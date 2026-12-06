@@ -1,0 +1,8 @@
+node_modules
+.git
+.data
+.wwebjs_auth
+.wwebjs_cache
+*.log
+test
+coverage

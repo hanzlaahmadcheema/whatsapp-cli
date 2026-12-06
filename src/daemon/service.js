@@ -19,6 +19,10 @@ class WhatsAppService extends EventEmitter {
     this._contactCache = new ContactCache();
     this._subscribers = new Set();
     this._heartbeatTimer = setInterval(() => this._checkHeartbeat(), 30000);
+    // A heartbeat must never keep the process alive on its own: the daemon
+    // is kept alive by its listening socket, and test processes (or a
+    // stopped service) should be able to exit once nothing else is pending.
+    if (typeof this._heartbeatTimer.unref === "function") this._heartbeatTimer.unref();
 
     this.controller.on("state", (s) => {
       this.state = s;

@@ -1,0 +1,16 @@
+# Caddy reverse proxy for the wa daemon — the recommended public path.
+#
+# Run the daemon on loopback only (the default) and let Caddy terminate TLS
+# with automatic HTTPS. Replace wa.example.com with your own domain, point
+# its DNS at this machine, then:
+#
+#   WA_HOST=127.0.0.1 WA_PORT=3000 node src/daemon/index.js --foreground
+#   caddy run --config Caddyfile.example --adapter caddyfile
+#
+# The API is then reachable at https://wa.example.com with the daemon's
+# x-wa-token as the only credential. Keep the daemon port firewalled so it
+# is only reachable through Caddy.
+
+wa.example.com {
+	reverse_proxy 127.0.0.1:3000
+}

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Public API mode** (`docs/public-api.md`):
+  - `wa daemon --host 0.0.0.0 --port 3000` (plus `WA_HOST` / `WA_PORT`) to
+    listen publicly; no flags keeps the loopback-only default.
+  - API key management: `WA_API_KEY` env var, `wa token show`, `wa token rotate`.
+  - TLS via `--tls-cert` / `--tls-key` (or `WA_TLS_CERT` / `WA_TLS_KEY`); a
+    half-configured pair fails loudly at startup.
+  - Internet hardening on all routes: per-IP+key rate limiting (60/min,
+    `WA_RATE_LIMIT_PER_MIN`, `429 RATE_LIMITED`), JSON body cap (1 MB,
+    `WA_BODY_LIMIT`; `/send-media` exempt), CORS allowlist
+    (`WA_CORS_ORIGINS`, denied by default).
+  - `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and
+    `Caddyfile.example` (reverse proxy with automatic HTTPS).
+
 ## [1.1.0] - 2026-10-30
 
 ### Added

@@ -151,9 +151,38 @@ wa tui                                       # launch interactive terminal UI
 | `wa tray [--foreground]` | Start native Linux StatusNotifierItem system-tray manager |
 | `wa reconnect` | Trigger a controlled session recovery and browser re-probe |
 | `wa autostart [enable\|disable\|status]` | Manage systemd user services for background startup on login |
+| `wa daemon [--host <ip>] [--port <n>]` | Start the daemon in the foreground (or show its state with no flags) |
+| `wa token <show\|rotate>` | Show the daemon API key, or rotate it (restart the daemon to apply) |
 | `wa stop` | Gracefully shut down the running background daemon |
 | `wa restart` | Restart the background daemon process |
 | `wa logout` | Force logout and unlink local session credentials |
+
+---
+
+## Public API
+
+The daemon can also run as a key-guarded public API that anyone can call
+from anywhere — no SSH, no tunnel. See the full reference in
+[`docs/public-api.md`](./docs/public-api.md).
+
+```bash
+WA_API_KEY="$(openssl rand -hex 32)" wa daemon --host 0.0.0.0 --port 3000
+
+curl -X POST http://your-host:3000/send \
+  -H "x-wa-token: $WA_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "message": "Hello from the API"}'
+```
+
+Public mode adds: `--host` / `--port` (or `WA_HOST` / `WA_PORT`), API key
+management (`wa token show` / `wa token rotate`, or `WA_API_KEY`), TLS
+(`--tls-cert` / `--tls-key` or `WA_TLS_CERT` / `WA_TLS_KEY`), per-IP+key
+rate limiting (60/min, `WA_RATE_LIMIT_PER_MIN`), a JSON body cap (1 MB,
+`WA_BODY_LIMIT`), and a CORS allowlist (`WA_CORS_ORIGINS`, denied by
+default). A `Dockerfile`, `docker-compose.yml`, and `Caddyfile.example`
+(reverse proxy with automatic HTTPS — the recommended public path) ship in
+the repo root. With no flags and no env vars the daemon stays loopback-only,
+exactly as before.
 
 ---
 
@@ -340,11 +369,15 @@ npm run patch
 
 ## Security & Privacy
 
-WhatsApp CLI is strictly **local-first**:
+WhatsApp CLI is strictly **local-first** by default:
 - The background daemon listens only on `127.0.0.1`.
 - Authentication tokens are generated randomly per boot with `0600` file permissions.
 - Session credentials and messages are stored on your local disk in `.wwebjs_auth/` and are **never** transmitted to third-party servers.
 - Media paths are strictly validated to prevent directory traversal and reject non-regular files.
+
+Public API mode (`docs/public-api.md`) is the opt-in exception: it binds the
+daemon to `0.0.0.0` behind an API key, with TLS, rate limiting, a body cap,
+and a deny-by-default CORS policy. Never expose it over plain HTTP.
 
 For full security architecture and vulnerability reporting, see [SECURITY.md](./SECURITY.md).
 

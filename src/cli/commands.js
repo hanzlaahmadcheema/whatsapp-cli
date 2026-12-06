@@ -384,12 +384,83 @@ async function cmdLogout() {
   console.log(`${EMOJI.y} ${pc.green("Logged out.")}`);
 }
 
-async function cmdDaemon() {
+async function cmdDaemon(parsed) {
+  const flags = (parsed && parsed.flags) || {};
+  // `wa daemon` with no flags keeps its old meaning: show daemon state.
+  // With --host/--port/--tls-cert/--tls-key/--foreground/--detach (or
+  // `wa daemon start`) it starts the daemon in the foreground instead.
+  const wantsStart =
+    (parsed && parsed.positional && parsed.positional[0] === "start") ||
+    flags.start ||
+    flags.host ||
+    flags.port ||
+    flags["tls-cert"] ||
+    flags["tls-key"] ||
+    flags.foreground ||
+    flags.detach;
+  if (wantsStart) {
+    const argv = [];
+    if (flags.host) argv.push("--host", String(flags.host));
+    if (flags.port) argv.push("--port", String(flags.port));
+    if (flags["tls-cert"]) argv.push("--tls-cert", String(flags["tls-cert"]));
+    if (flags["tls-key"]) argv.push("--tls-key", String(flags["tls-key"]));
+    if (flags.foreground) argv.push("--foreground");
+    if (flags.detach) argv.push("--detach");
+    const { main } = require("../daemon");
+    await main(argv);
+    return;
+  }
   const { base, token } = await getDaemon();
   const res = await request(base, token, "GET", ROUTES.STATUS);
   const stateColor =
     res.ok ? pc.green : res.state === "connecting" ? pc.yellow : pc.red;
   console.log(pair("Daemon state", stateColor(res.ok ? res.state : "unknown")));
+}
+
+// API key management: `wa token show` / `wa token rotate`.
+// The key is the daemon's x-wa-token. WA_API_KEY, when set in the
+// environment, always wins over the stored key.
+async function cmdToken(parsed) {
+  const { getOrCreateToken, getStoredToken, rotateStoredToken } = require("../ipc/token");
+  const daemonStore = require("../store/daemon");
+  const sub = parsed && parsed.positional ? parsed.positional[0] : undefined;
+
+  if (sub === "show") {
+    const envKey = process.env.WA_API_KEY || null;
+    const stored = getStoredToken();
+    const token = envKey || stored || getOrCreateToken();
+    const d = daemonStore.read();
+    const scheme = d && d.tls ? "https" : process.env.WA_TLS_CERT ? "https" : "http";
+    const host = (d && d.host) || process.env.WA_HOST || "127.0.0.1";
+    const port = (d && d.port) || process.env.WA_PORT || "(random port — start the daemon first)";
+    console.log(pair("API key", token));
+    console.log(pair("Base URL", `${scheme}://${host}:${port}`));
+    if (envKey) console.log(pc.dim("Key comes from WA_API_KEY in the environment."));
+    else if (!d) console.log(pc.dim("Daemon is not running; start it to get a stable base URL."));
+    console.log(pc.yellow("Keep this key secret. Anyone with it can send WhatsApp messages as this account."));
+    return;
+  }
+
+  if (sub === "rotate") {
+    const token = rotateStoredToken();
+    console.log(pair("New API key", token));
+    console.log("Restart the daemon for the new key to take effect: wa stop && wa daemon start");
+    if (process.env.WA_API_KEY) {
+      console.log(
+        pc.yellow(
+          "Warning: WA_API_KEY is set in the environment and overrides the stored key. " +
+            "Unset it for the rotated key to take effect."
+        )
+      );
+    }
+    console.log(pc.yellow("The old key stops working after the restart. Print this key once and store it safely."));
+    return;
+  }
+
+  console.log("Usage: wa token <show|rotate>");
+  console.log("  show    Print the current API key and the daemon base URL");
+  console.log("  rotate  Generate a new API key (restart the daemon to apply it)");
+  process.exit(2);
 }
 
 async function cmdTui() {
@@ -871,6 +942,7 @@ const handlers = {
   receive: cmdReceive,
   logout: cmdLogout,
   daemon: cmdDaemon,
+  token: cmdToken,
   tui: cmdTui,
   mcp: cmdMcp,
   "send-image": cmdSendImage,

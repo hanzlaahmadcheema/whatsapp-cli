@@ -1,14 +1,33 @@
 "use strict";
 
+const fs = require("fs");
 const http = require("http");
+const https = require("https");
 const { URL } = require("url");
 const { ROUTES, ok, fail, STATE } = require("../ipc/protocol");
 const { generateToken, TOKEN_HEADER } = require("../ipc/token");
 const daemonStore = require("../store/daemon");
 const { handleWebhookRoute } = require("./webhook-routes");
+const {
+  DEFAULTS: PUBLIC_DEFAULTS,
+  RateLimiter,
+  corsHeadersFor,
+  validateTlsConfig,
+} = require("./public-api");
 
 class DaemonServer {
-  constructor({ service, port = 0, host = "127.0.0.1", token = null, webhookDataDir = null }) {
+  constructor({
+    service,
+    port = 0,
+    host = "127.0.0.1",
+    token = null,
+    webhookDataDir = null,
+    tlsCert = null,
+    tlsKey = null,
+    rateLimitPerMin = PUBLIC_DEFAULTS.rateLimitPerMin,
+    bodyLimitBytes = PUBLIC_DEFAULTS.bodyLimitBytes,
+    corsOrigins = PUBLIC_DEFAULTS.corsOrigins,
+  } = {}) {
     this.service = service;
     this.host = host;
     this.port = port;
@@ -18,10 +37,37 @@ class DaemonServer {
     this.webhookDataDir = webhookDataDir;
     this._webhookQueue = null;
     this._webhookBridge = null;
+    this.tlsCert = tlsCert;
+    this.tlsKey = tlsKey;
+    this.isHttps = Boolean(tlsCert && tlsKey);
+    // Fail loudly at construction when only half of a TLS pair is given.
+    validateTlsConfig({ tlsCert, tlsKey });
+    this.rateLimiter = new RateLimiter(rateLimitPerMin);
+    this.rateLimitPerMin = rateLimitPerMin;
+    this.bodyLimitBytes = bodyLimitBytes;
+    this.corsOrigins = Array.isArray(corsOrigins) ? corsOrigins : [];
   }
 
   start() {
-    this.server = http.createServer((req, res) => this.handle(req, res));
+    let server;
+    if (this.isHttps) {
+      let key;
+      let cert;
+      try {
+        key = fs.readFileSync(this.tlsKey);
+      } catch (err) {
+        throw new Error(`TLS key file could not be read (${this.tlsKey}): ${err.message}`);
+      }
+      try {
+        cert = fs.readFileSync(this.tlsCert);
+      } catch (err) {
+        throw new Error(`TLS certificate file could not be read (${this.tlsCert}): ${err.message}`);
+      }
+      server = https.createServer({ key, cert }, (req, res) => this.handle(req, res));
+    } else {
+      server = http.createServer((req, res) => this.handle(req, res));
+    }
+    this.server = server;
     this.attachWebhookBridge();
     return new Promise((resolve, reject) => {
       this.server.once("error", reject);
@@ -76,6 +122,38 @@ class DaemonServer {
   }
 
   handle(req, res) {
+    // 1. Rate limiting applies to every request, authenticated or not, so a
+    // flood cannot starve the daemon before auth is even checked.
+    // req.socket may be absent when handle() is driven directly in tests.
+    const remoteIp = (req.socket && req.socket.remoteAddress) || "unknown";
+    const rateKey = `${remoteIp}:${this.requestToken(req) || ""}`;
+    const rate = this.rateLimiter.check(rateKey);
+    if (!rate.allowed) {
+      res.setHeader("retry-after", String(rate.retryAfterSec));
+      return this.json(
+        res,
+        429,
+        fail(
+          "RATE_LIMITED",
+          `Rate limit exceeded: ${this.rateLimitPerMin} requests per minute per IP and API key. Retry in ${rate.retryAfterSec}s.`
+        )
+      );
+    }
+
+    // 2. CORS preflight: browsers send OPTIONS without credentials, so it is
+    // answered before auth. Only a listed origin gets CORS headers back.
+    const corsHeaders = corsHeadersFor(req.headers.origin, this.corsOrigins);
+    if (req.method === "OPTIONS") {
+      if (corsHeaders) res.writeHead(204, corsHeaders);
+      else res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (corsHeaders) {
+      for (const [name, value] of Object.entries(corsHeaders)) res.setHeader(name, value);
+    }
+
+    // 3. Auth, then routing.
     if (!this.authorize(req)) {
       return this.json(res, 401, fail("UNAUTHORIZED", "Missing or invalid token"));
     }
@@ -98,7 +176,11 @@ class DaemonServer {
       return this.withBody(req, res, (body) => this.handleSend(res, body));
     }
     if (pathname === ROUTES.SEND_MEDIA && method === "POST") {
-      return this.withBody(req, res, (body) => this.handleSendMedia(res, body));
+      // Media uploads carry base64 payloads and keep their existing (uncapped)
+      // behaviour; the generic JSON body cap does not apply here.
+      return this.withBody(req, res, (body) => this.handleSendMedia(res, body), {
+        maxBytes: Infinity,
+      });
     }
     if (pathname === ROUTES.MEDIA_INFO && method === "GET") {
       return this.handleMediaInfo(req, res);
@@ -150,6 +232,18 @@ class DaemonServer {
     }
 
     return this.json(res, 404, fail("NOT_FOUND", `No route for ${method} ${pathname}`));
+  }
+
+  // The API key presented on this request (x-wa-token header or Bearer
+  // token), or null when none was presented. Used to bucket rate limits.
+  requestToken(req) {
+    if (req.headers[TOKEN_HEADER]) return String(req.headers[TOKEN_HEADER]);
+    const auth = req.headers["authorization"];
+    if (typeof auth === "string") {
+      const match = auth.match(/^Bearer\s+(.+)$/i);
+      if (match) return match[1].trim();
+    }
+    return null;
   }
 
   authorize(req) {
@@ -376,12 +470,26 @@ class DaemonServer {
     return res;
   }
 
-  withBody(req, res, handler) {
+  // Reads a JSON body, enforcing a size cap (default: the daemon's
+  // bodyLimitBytes). Media uploads pass { maxBytes: Infinity } to keep their
+  // existing behaviour. Oversized bodies get 413 and the stream is cut off.
+  withBody(req, res, handler, { maxBytes = this.bodyLimitBytes } = {}) {
     let data = "";
+    let receivedBytes = 0;
+    let rejected = false;
     req.on("data", (chunk) => {
+      if (rejected) return;
+      receivedBytes += Buffer.byteLength(chunk);
+      if (receivedBytes > maxBytes) {
+        rejected = true;
+        this.json(res, 413, fail("BODY_TOO_LARGE", `Request body exceeds the ${maxBytes} byte limit`));
+        req.destroy();
+        return;
+      }
       data += chunk;
     });
     req.on("end", () => {
+      if (rejected) return;
       try {
         handler(JSON.parse(data || "{}"));
       } catch {
