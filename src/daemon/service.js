@@ -269,19 +269,180 @@ class WhatsAppService extends EventEmitter {
 
   // ---- actions ----
 
-  async send({ to, body, ttl = 60000 }) {
+  async send({ to, body, quotedMessageId, ttl = 60000 }) {
     if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
     const client = this.client;
     if (!client || typeof client.sendMessage !== "function") {
       return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
     }
     try {
-      const msg = await this.withClient("send", () => client.sendMessage(to, body), ttl);
+      // Quote-reply (Phase 1): when quotedMessageId is present it must
+      // resolve to a real message first. whatsapp-web.js 1.34.7's injected
+      // sendMessage silently sends a PLAIN message when the quoted id is
+      // not found (quotedMsgOptions stays {}), so the daemon validates
+      // up front and refuses with INVALID_QUOTED_MESSAGE instead.
+      // getMessageById throws "Invalid serialized message id specified"
+      // for malformed ids; a valid-but-unknown id resolves to null. (If
+      // the client had no getMessageById at all the check is skipped —
+      // whatsapp-web.js 1.34.7 always provides it.)
+      if (quotedMessageId && typeof client.getMessageById === "function") {
+        let quoted = null;
+        try {
+          quoted = await this._getMessageById(quotedMessageId);
+        } catch (err) {
+          return fail(
+            "INVALID_QUOTED_MESSAGE",
+            `Quoted message "${quotedMessageId}" is not a valid message id (${err && err.message ? err.message : err}). No message was sent.`
+          );
+        }
+        if (!quoted) {
+          if (this.state !== STATE.READY) {
+            return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
+          }
+          return fail(
+            "INVALID_QUOTED_MESSAGE",
+            `Quoted message "${quotedMessageId}" was not found and cannot be quoted. No message was sent.`
+          );
+        }
+      }
+      // whatsapp-web.js 1.34.7: sendMessage(chatId, content, { quotedMessageId })
+      // sends a quote-reply to the given message id.
+      const options = quotedMessageId ? { quotedMessageId } : undefined;
+      const msg = await this.withClient("send", () => client.sendMessage(to, body, options), ttl);
       if (!msg) return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
-      return ok({ to, body, messageId: msg.id._serialized, timestamp: Date.now() });
+      return ok({ to, body, quotedMessageId: quotedMessageId || null, messageId: msg.id._serialized, timestamp: Date.now() });
     } catch (err) {
       return fail("SEND_FAILED", String(err && err.message ? err.message : err));
     }
+  }
+
+  // ---- message actions (Phase 1) ----
+  // RESTful routes: POST /messages/:id/react, DELETE /messages/:id/react,
+  // POST /messages/:id/edit, DELETE /messages/:id, POST /messages/:id/seen.
+
+  // Resolves a Message object by serialized id, or null when it cannot be
+  // found (or the client has no getMessageById). Callers translate null
+  // into NOT_FOUND, matching getMediaInfo/downloadMedia.
+  async _getMessageById(messageId) {
+    const client = this.client;
+    if (!client || typeof client.getMessageById !== "function") return null;
+    return this.withClient("getMessageById", () => client.getMessageById(messageId));
+  }
+
+  _requireMessageClient() {
+    if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    const client = this.client;
+    if (!client || typeof client.getMessageById !== "function") {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
+    }
+    return null;
+  }
+
+  // React to a message. whatsapp-web.js 1.34.7: Message.react(emoji) /
+  // Client.sendReaction(messageId, reaction); an empty string removes the
+  // reaction. The emoji must be a single emoji, else INVALID_REACTION.
+  async reactToMessage({ messageId, emoji }) {
+    if (!messageId) return fail("BAD_REQUEST", "`messageId` is required.");
+    if (typeof emoji !== "string") {
+      return fail("BAD_REQUEST", "`emoji` is required (send an empty string to remove the reaction).");
+    }
+    if (emoji !== "") {
+      const { isSingleEmoji } = require("../ipc/emoji");
+      if (!isSingleEmoji(emoji)) {
+        return fail("INVALID_REACTION", `"${emoji}" is not a single emoji. Send one emoji (e.g. "👍"), or an empty string to remove the reaction.`);
+      }
+    }
+    const gate = this._requireMessageClient();
+    if (gate) return gate;
+    try {
+      const msg = await this._getMessageById(messageId);
+      if (!msg) return fail("NOT_FOUND", `Message with ID "${messageId}" was not found.`);
+      if (typeof msg.react !== "function") {
+        return fail("NOT_SUPPORTED", "This client version does not support reactions.");
+      }
+      await this.withClient("react", () => msg.react(emoji));
+      return ok({ messageId, emoji, removed: emoji === "" });
+    } catch (err) {
+      return fail("REACT_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  // Edit a message. whatsapp-web.js 1.34.7: Message.edit(content) returns
+  // the edited Message, or null when the message is not editable (only your
+  // own text messages can be edited, within WhatsApp's edit window) — the
+  // daemon reports that as 409 NOT_SUPPORTED, per the Phase 1 spec.
+  async editMessage({ messageId, text }) {
+    if (!messageId) return fail("BAD_REQUEST", "`messageId` is required.");
+    if (typeof text !== "string" || !text.trim()) {
+      return fail("BAD_REQUEST", "`text` is required and cannot be empty (1–65,000 characters).");
+    }
+    if (text.length > 65000) {
+      return fail("BAD_REQUEST", "`text` exceeds the 65,000 character limit.");
+    }
+    const gate = this._requireMessageClient();
+    if (gate) return gate;
+    try {
+      const msg = await this._getMessageById(messageId);
+      if (!msg) return fail("NOT_FOUND", `Message with ID "${messageId}" was not found.`);
+      if (typeof msg.edit !== "function") {
+        return fail("NOT_SUPPORTED", "This client version does not support message editing.");
+      }
+      const edited = await this.withClient("editMessage", () => msg.edit(text));
+      if (!edited) {
+        return fail(
+          "NOT_SUPPORTED",
+          "Message cannot be edited (only your own text messages can be edited, within WhatsApp's edit window)."
+        );
+      }
+      return ok({
+        messageId,
+        text,
+        editedMessageId: (edited.id && (edited.id._serialized || edited.id)) || messageId,
+        timestamp: Date.now(),
+      });
+    } catch (err) {
+      return fail("EDIT_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  // Delete a message. whatsapp-web.js 1.34.7: Message.delete(everyone,
+  // clearMedia). Revoke-for-everyone is only attempted for your own
+  // messages (fromMe): that is the case the library can always revoke, and
+  // the only one the daemon can confirm. Deleting someone else's message
+  // always deletes for you only — group-admin revoke of others' messages
+  // is not attempted, so deletedForEveryone is never guessed.
+  async deleteMessage({ messageId, forEveryone = true }) {
+    if (!messageId) return fail("BAD_REQUEST", "`messageId` is required.");
+    const gate = this._requireMessageClient();
+    if (gate) return gate;
+    try {
+      const msg = await this._getMessageById(messageId);
+      if (!msg) return fail("NOT_FOUND", `Message with ID "${messageId}" was not found.`);
+      if (typeof msg.delete !== "function") {
+        return fail("NOT_SUPPORTED", "This client version does not support message deletion.");
+      }
+      const effectiveForEveryone = Boolean(forEveryone) && msg.fromMe === true;
+      await this.withClient("deleteMessage", () => msg.delete(effectiveForEveryone));
+      return ok({ messageId, deletedForEveryone: effectiveForEveryone });
+    } catch (err) {
+      return fail("DELETE_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  // Mark a SINGLE message seen. NOT POSSIBLE in whatsapp-web.js 1.34.7:
+  // the library only exposes chat-level Client.sendSeen(chatId)
+  // (window.WWebJS.sendSeen -> WAWebUpdateUnreadChatAction.sendSeen with no
+  // per-message parameter). There is no per-message seen API to call, so
+  // this method deliberately reports NOT_SUPPORTED instead of faking it —
+  // marking the whole chat seen would misrepresent the request. Use
+  // POST /chat/seen for the chat-level action.
+  async markMessageSeen({ messageId }) {
+    if (!messageId) return fail("BAD_REQUEST", "`messageId` is required.");
+    if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    return fail(
+      "NOT_SUPPORTED",
+      "Marking a single message seen is not supported by whatsapp-web.js 1.34.7 (only chat-level seen exists). Use POST /chat/seen to mark the whole chat read."
+    );
   }
 
   async sendMedia({ to, media, options = {} }) {

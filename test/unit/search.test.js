@@ -658,7 +658,7 @@ test("Daemon GET /search route handles Bearer token, x-wa-token, and rejects inv
 // -------------------------------------------------------------
 // 5. MCP Tool Registration & Execution
 // -------------------------------------------------------------
-test("MCP server registers whatsapp_search tool (13 total tools) and handles execution", async () => {
+test("MCP server registers whatsapp_search tool (17 total tools) and handles execution", async () => {
   const registeredTools = [];
   const mockServer = {
     tool: (name, description, schema, handler) => {
@@ -688,8 +688,8 @@ test("MCP server registers whatsapp_search tool (13 total tools) and handles exe
 
   registerTools(mockServer, mockClient);
 
-  // Exactly 13 tools registered
-  assert.equal(registeredTools.length, 13);
+  // Exactly 17 tools registered (13 original + 4 Phase 1 message actions)
+  assert.equal(registeredTools.length, 17);
 
   // All 12 original tools preserved
   const expectedOriginalTools = [

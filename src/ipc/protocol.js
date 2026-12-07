@@ -12,6 +12,11 @@ const ROUTES = Object.freeze({
   LOGOUT: "/logout",
   CHAT_SEEN: "/chat/seen",
   CHAT_ARCHIVE: "/chat/archive",
+  // RESTful message-action routes live under this prefix with a path id:
+  // POST /messages/:id/react, DELETE /messages/:id/react,
+  // POST /messages/:id/edit, DELETE /messages/:id,
+  // POST /messages/:id/seen (see service.js: not supported by wwebjs 1.34.7).
+  MESSAGES: "/messages",
   SEND_MEDIA: "/send-media",
   MEDIA_INFO: "/media/info",
   MEDIA_DOWNLOAD: "/media/download",

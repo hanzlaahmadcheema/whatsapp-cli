@@ -205,7 +205,11 @@ node src/mcp/index.js
 | `whatsapp_list_chats` | List Chats | `limit` (default: 50) | Retrieve recent conversations sorted by latest activity with unread counts. |
 | `whatsapp_list_contacts` | Search Contacts | `name` (optional) | Query address book contacts by display name. |
 | `whatsapp_get_chat_history` | Read History | `target`, `limit` (default: 50) | Fetch past messages for a contact, group JID, or `'me'`. |
-| `whatsapp_send_message` | Send Text | `target`, `message` | Send plain text message (up to 65,000 characters). |
+| `whatsapp_send_message` | Send Text | `target`, `message`, `quotedMessageId` (optional) | Send plain text message (up to 65,000 characters); `quotedMessageId` sends it as a quote-reply to that message. |
+| `whatsapp_react_to_message` | React | `messageId`, `emoji` | React to a message with a single emoji (empty string removes the reaction). |
+| `whatsapp_edit_message` | Edit Message | `messageId`, `text` | Edit one of your own sent text messages (1–65,000 chars, within WhatsApp's edit window). |
+| `whatsapp_delete_message` | Delete Message | `messageId`, `forEveryone` (default: true) | Delete a message; `forEveryone` is honored for your own messages only. |
+| `whatsapp_mark_message_seen` | Mark Message Seen | `messageId` | Per-message seen — NOT SUPPORTED by whatsapp-web.js 1.34.7; always reports that (use `whatsapp_mark_seen` for the chat). |
 | `whatsapp_send_image` | Send Photo | `target`, `filePath`, `caption` | Send an image file up to 16 MB with an optional caption. |
 | `whatsapp_send_document` | Send Document | `target`, `filePath`, `filename`, `caption` | Send any document or binary file up to 100 MB with custom or original filename. |
 | `whatsapp_get_recent_media` | List Incoming Media | `chatId`, `type`, `limit`, `sinceTimestamp` | List recently received photos and documents with message IDs and metadata. |

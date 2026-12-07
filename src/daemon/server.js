@@ -231,7 +231,62 @@ class DaemonServer {
       return this.handleResume(res);
     }
 
+    // RESTful message actions (Phase 1): /messages/:id/react|edit|seen,
+    // DELETE /messages/:id. The :id is a URL-encoded serialized message id.
+    const messageAction = this.matchMessageRoute(pathname);
+    if (messageAction) {
+      const { id, action } = messageAction;
+      if (action === "react" && method === "POST") {
+        return this.withBody(req, res, (body) => this.handleMessageReact(res, id, body));
+      }
+      if (action === "react" && method === "DELETE") {
+        return this.handleMessageReact(res, id, { emoji: "" });
+      }
+      if (action === "edit" && method === "POST") {
+        return this.withBody(req, res, (body) => this.handleMessageEdit(res, id, body));
+      }
+      if (action === "seen" && method === "POST") {
+        return this.handleMessageSeen(res, id);
+      }
+      if (!action && method === "DELETE") {
+        return this.withBody(req, res, (body) => this.handleMessageDelete(req, res, id, body));
+      }
+    }
+
     return this.json(res, 404, fail("NOT_FOUND", `No route for ${method} ${pathname}`));
+  }
+
+  // Matches /messages/:id and /messages/:id/:action (react|edit|seen).
+  // Returns { id, action } or null when the path is not a message route.
+  matchMessageRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "messages" || !parts[1]) return null;
+    if (parts.length === 2) {
+      try {
+        return { id: decodeURIComponent(parts[1]), action: null };
+      } catch {
+        return null;
+      }
+    }
+    if (parts.length === 3) {
+      try {
+        return { id: decodeURIComponent(parts[1]), action: parts[2] };
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // HTTP status for a service result: validation errors are 400, unknown
+  // ids are 404, everything else that failed (not ready, not supported,
+  // send failures) is 409.
+  resultStatus(result) {
+    if (result.ok) return 200;
+    const code = (result.error && result.error.code) || "";
+    if (code === "BAD_REQUEST" || code.startsWith("INVALID_")) return 400;
+    if (code === "NOT_FOUND") return 404;
+    return 409;
   }
 
   // The API key presented on this request (x-wa-token header or Bearer
@@ -271,12 +326,52 @@ class DaemonServer {
   }
 
   async handleSend(res, body) {
-    const { to, message } = body || {};
+    const { to, message, quotedMessageId } = body || {};
     if (!to || !message) {
       return this.json(res, 400, fail("BAD_REQUEST", "`to` and `message` are required"));
     }
-    const result = await this.service.send({ to, body: message });
-    return this.json(res, result.ok ? 200 : 409, result);
+    const result = await this.service.send({ to, body: message, quotedMessageId });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageReact(res, messageId, body) {
+    const { emoji } = body || {};
+    // An empty string is a valid emoji value: it removes the reaction.
+    if (typeof emoji !== "string") {
+      return this.json(res, 400, fail("BAD_REQUEST", "`emoji` is required (send an empty string to remove the reaction)"));
+    }
+    const result = await this.service.reactToMessage({ messageId, emoji });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageEdit(res, messageId, body) {
+    const { text } = body || {};
+    if (typeof text !== "string" || !text) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`text` is required (1–65,000 characters)"));
+    }
+    const result = await this.service.editMessage({ messageId, text });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageDelete(req, res, messageId, body) {
+    // forEveryone comes from the JSON body, or the ?forEveryone= query
+    // parameter (DELETE bodies are dropped by some clients/proxies).
+    // Absent from both, the service defaults it to true.
+    let forEveryone;
+    if (body && body.forEveryone !== undefined) {
+      forEveryone = !!body.forEveryone;
+    } else {
+      const qs = new URL(req.url, "http://x").searchParams;
+      const q = qs.get("forEveryone");
+      if (q !== null) forEveryone = q === "true" || q === "1";
+    }
+    const result = await this.service.deleteMessage({ messageId, forEveryone });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageSeen(res, messageId) {
+    const result = await this.service.markMessageSeen({ messageId });
+    return this.json(res, this.resultStatus(result), result);
   }
 
   async handleSendMedia(res, body) {
