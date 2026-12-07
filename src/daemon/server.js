@@ -237,6 +237,38 @@ class DaemonServer {
         maxBytes: Infinity,
       });
     }
+    // Phase 6 — audio / voice-note sends: base64 payloads like
+    // /send-media, so the same uncapped body applies (audio ≤ 16 MB,
+    // enforced when the media is loaded).
+    if (pathname === ROUTES.SEND_AUDIO && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleSendAudio(res, body), {
+        maxBytes: Infinity,
+      });
+    }
+    if (pathname === ROUTES.SEND_VOICE_NOTE && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleSendVoiceNote(res, body), {
+        maxBytes: Infinity,
+      });
+    }
+    // Phase 6 — groups: GET /groups (list), GET /groups/:id (detail),
+    // GET /groups/:id/participants, POST /groups/:id/add|remove|
+    // promote|demote. The :id is a URL-encoded group JID (...@g.us).
+    if (pathname === ROUTES.GROUPS && method === "GET") {
+      return this.handleGroupsList(req, res);
+    }
+    const groupRoute = this.matchGroupRoute(pathname);
+    if (groupRoute) {
+      const { id, action } = groupRoute;
+      if (!action && method === "GET") {
+        return this.handleGroupGet(res, id);
+      }
+      if (action === "participants" && method === "GET") {
+        return this.handleGroupParticipants(res, id);
+      }
+      if (["add", "remove", "promote", "demote"].includes(action) && method === "POST") {
+        return this.withBody(req, res, (body) => this.handleGroupAction(res, id, action, body));
+      }
+    }
     if (pathname === ROUTES.MEDIA_INFO && method === "GET") {
       return this.handleMediaInfo(req, res);
     }
@@ -378,6 +410,22 @@ class DaemonServer {
       } catch {
         return null;
       }
+    }
+    return null;
+  }
+
+  // Phase 6 — matches /groups/:id and /groups/:id/:action
+  // (participants|add|remove|promote|demote). Returns { id, action } or
+  // null. The :id is a URL-encoded group JID (...@g.us).
+  matchGroupRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "groups" || !parts[1]) return null;
+    try {
+      const id = decodeURIComponent(parts[1]);
+      if (parts.length === 2) return { id, action: null };
+      if (parts.length === 3) return { id, action: parts[2] };
+    } catch {
+      return null;
     }
     return null;
   }
@@ -721,6 +769,99 @@ class DaemonServer {
     } catch (err) {
       return this.json(res, 400, fail("INVALID_MEDIA", err && err.message ? err.message : String(err)));
     }
+  }
+
+  // Phase 6 — POST /send-audio {to, filePath|data+base64, mimetype,
+  // filename?, caption?}: send an audio file as audio (not a document).
+  // Audio is capped at 16 MB (MAX_AUDIO_SIZE_BYTES); anything that is
+  // not audio/* is 400 INVALID_MEDIA.
+  async handleSendAudio(res, body) {
+    const { to, filePath, data, mimetype, filename, caption } = body || {};
+    if (!to || (!filePath && !data)) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`to` and either `filePath` or `data` are required"));
+    }
+    try {
+      const { loadMessageMedia } = require("../media");
+      const media = loadMessageMedia({
+        filePath,
+        data,
+        mimetype,
+        filename,
+        isAudio: true,
+      });
+      const result = await this.service.sendAudio({
+        to,
+        media,
+        options: { caption: caption || undefined },
+      });
+      return this.json(res, this.resultStatus(result), result);
+    } catch (err) {
+      return this.json(res, 400, fail("INVALID_MEDIA", err && err.message ? err.message : String(err)));
+    }
+  }
+
+  // Phase 6 — POST /send-voice-note {to, filePath|data+base64}: send
+  // the audio as a voice note (whatsapp-web.js 1.34.7 sendAudioAsVoice).
+  // Voice notes take no caption. The native format is opus in ogg
+  // (audio/ogg); other audio/* is handed to WhatsApp Web's media prep.
+  async handleSendVoiceNote(res, body) {
+    const { to, filePath, data, mimetype, filename } = body || {};
+    if (!to || (!filePath && !data)) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`to` and either `filePath` or `data` are required"));
+    }
+    try {
+      const { loadMessageMedia } = require("../media");
+      const media = loadMessageMedia({
+        filePath,
+        data,
+        mimetype,
+        filename,
+        isAudio: true,
+      });
+      const result = await this.service.sendVoiceNote({ to, media });
+      return this.json(res, this.resultStatus(result), result);
+    } catch (err) {
+      return this.json(res, 400, fail("INVALID_MEDIA", err && err.message ? err.message : String(err)));
+    }
+  }
+
+  // Phase 6 — GET /groups?limit= (default 50, clamped 1–200): groups
+  // only, with {id, name, participantsCount, timestamp, lastMessage}.
+  async handleGroupsList(req, res) {
+    const qs = new URL(req.url, "http://x").searchParams;
+    let limit = parseInt(qs.get("limit") || "50", 10);
+    if (!Number.isFinite(limit)) limit = 50;
+    limit = Math.max(1, Math.min(limit, 200));
+    const groups = await this.service.getGroups({ limit });
+    return this.json(res, 200, ok({ count: groups.length, groups }));
+  }
+
+  // Phase 6 — GET /groups/:id: group detail (404 when the id is not a
+  // group, 400 INVALID_GROUP when the chat exists but is not a group).
+  async handleGroupGet(res, groupId) {
+    const result = await this.service.getGroup(groupId);
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 6 — GET /groups/:id/participants: {id, name, number, isAdmin}
+  // per participant.
+  async handleGroupParticipants(res, groupId) {
+    const result = await this.service.getGroupParticipants(groupId);
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 6 — POST /groups/:id/add|remove|promote|demote
+  // {numbers: []}: membership changes. `numbers` are international
+  // phone numbers (no "+") or @c.us JIDs; the per-participant outcome
+  // is the whatsapp-web.js result, keyed by JID.
+  async handleGroupAction(res, groupId, action, body) {
+    const { numbers } = body || {};
+    let result;
+    if (action === "add") result = await this.service.addGroupParticipants(groupId, numbers);
+    else if (action === "remove") result = await this.service.removeGroupParticipants(groupId, numbers);
+    else if (action === "promote") result = await this.service.promoteGroupParticipants(groupId, numbers);
+    else result = await this.service.demoteGroupParticipants(groupId, numbers);
+    return this.json(res, this.resultStatus(result), result);
   }
 
   async handleMediaInfo(req, res) {

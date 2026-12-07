@@ -27,6 +27,10 @@ const ROUTES = Object.freeze({
   QUEUE_RETRY_FAILED: "/queue/retry-failed",
   MESSAGES: "/messages",
   SEND_MEDIA: "/send-media",
+  // Phase 6 — audio/voice notes and groups.
+  SEND_AUDIO: "/send-audio",
+  SEND_VOICE_NOTE: "/send-voice-note",
+  GROUPS: "/groups",
   MEDIA_INFO: "/media/info",
   MEDIA_DOWNLOAD: "/media/download",
   RECENT_MEDIA: "/media/recent",

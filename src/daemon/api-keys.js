@@ -240,7 +240,8 @@ function requiredScope(method, pathname) {
 
   // GET /health, /status, /chats, /contacts, /history, /messages,
   // /messages/:id, /messages/:id/status, /search, /queue, /queue/:id,
-  // /media/info, /media/recent, /media/stats, /receive
+  // /media/info, /media/recent, /media/stats, /receive,
+  // /groups, /groups/:id, /groups/:id/participants (Phase 6)
   if (method === "GET") {
     if (
       pathname === "/health" ||
@@ -252,11 +253,18 @@ function requiredScope(method, pathname) {
       pathname === "/search" ||
       pathname === "/queue" ||
       pathname === "/receive" ||
+      pathname === "/groups" ||
       pathname === "/media/info" ||
       pathname === "/media/recent" ||
       pathname === "/media/stats"
     ) {
       return "read";
+    }
+    // Phase 6 — group reads: GET /groups/:id and
+    // GET /groups/:id/participants.
+    if (parts[0] === "groups" && parts.length === 2) return "read"; // /groups/:id
+    if (parts[0] === "groups" && parts.length === 3 && parts[2] === "participants") {
+      return "read"; // /groups/:id/participants
     }
     if (parts[0] === "messages" && parts.length === 2) return "read"; // /messages/:id
     if (parts[0] === "messages" && parts.length === 3 && parts[2] === "status") {
@@ -269,6 +277,15 @@ function requiredScope(method, pathname) {
 
   if (method === "POST") {
     if (pathname === "/send" || pathname === "/send-media") return "send";
+    // Phase 6 — audio / voice-note sends, and group membership changes.
+    if (pathname === "/send-audio" || pathname === "/send-voice-note") return "send";
+    if (
+      parts[0] === "groups" &&
+      parts.length === 3 &&
+      ["add", "remove", "promote", "demote"].includes(parts[2])
+    ) {
+      return "send"; // POST /groups/:id/add|remove|promote|demote
+    }
     if (pathname === "/chat/seen" || pathname === "/chat/archive") return "send";
     if (pathname === "/media/download") return "read"; // read-only download
     if (pathname === "/media/clean") return "admin";
