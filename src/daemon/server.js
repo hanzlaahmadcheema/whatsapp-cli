@@ -32,10 +32,16 @@ class DaemonServer {
     // Phase 4 — injectable for tests; default is the on-disk store at
     // .data/api-keys.json (created lazily on first key creation).
     apiKeyStore = null,
+    // Phase 5 — the session this daemon serves (default "session").
+    // Every request is checked against it: the X-WA-Session header must
+    // name this session (or be absent, which means the default session),
+    // and a key bound to a session may only access that session.
+    sessionName = "session",
   } = {}) {
     this.service = service;
     this.host = host;
     this.port = port;
+    this.sessionName = sessionName;
     this.token = token || generateToken();
     this.server = null;
     this.sseClients = new Set();
@@ -164,7 +170,8 @@ class DaemonServer {
       for (const [name, value] of Object.entries(corsHeaders)) res.setHeader(name, value);
     }
 
-    // 3. Auth, then per-key rate limiting, then scope enforcement.
+    // 3. Auth, then Phase 5 session resolution, then per-key rate
+    // limiting, then scope enforcement.
     // Missing/invalid key -> 401 UNAUTHORIZED (unchanged); a valid key
     // without the scope for this route -> 403 FORBIDDEN_SCOPE.
     const auth = this.authenticate(req);
@@ -173,6 +180,17 @@ class DaemonServer {
     }
     const { pathname } = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     const method = req.method;
+    // Phase 5 — every endpoint accepts an optional X-WA-Session header
+    // (absent means the default session). A malformed name is
+    // 400 INVALID_SESSION; a well-formed name this daemon does not serve
+    // — including a key bound to a different session — is
+    // 404 SESSION_NOT_FOUND. The session check runs before scope
+    // enforcement so a wrong-session request never leaks whether the key
+    // would have had scope for the route.
+    const sessionCheck = this.resolveRequestSession(req, auth);
+    if (!sessionCheck.ok) {
+      return this.json(res, sessionCheck.status, sessionCheck.error);
+    }
     const keyRate = this.keyRateLimiter.check(`key:${auth.keyId}`);
     if (!keyRate.allowed) {
       res.setHeader("retry-after", String(keyRate.retryAfterSec));
@@ -388,23 +406,72 @@ class DaemonServer {
     return null;
   }
 
-  // Phase 4 — resolve the presented key to { scope, keyId } or null.
-  // The daemon token (WA_API_KEY, or the auto-generated stored token)
-  // is the default admin key (id "default") for backwards compatibility.
-  // Any other key is looked up in the scoped-key store by SHA-256 hash;
-  // a revoked key is rejected exactly like an unknown one (401).
-  // A successful scoped-key auth also refreshes its lastUsedAt
-  // (throttled inside the store, at most one file write per minute).
+  // Phase 4 — resolve the presented key to { scope, keyId, session } or
+  // null. The daemon token (WA_API_KEY, or the auto-generated stored
+  // token) is the default admin key (id "default") for backwards
+  // compatibility; it is not bound to any session. Any other key is
+  // looked up in the scoped-key store by SHA-256 hash; a revoked key is
+  // rejected exactly like an unknown one (401). Phase 5: a key record may
+  // carry a `session` binding, returned here so the session check can
+  // enforce it. A successful scoped-key auth also refreshes its
+  // lastUsedAt (throttled inside the store, at most one file write per
+  // minute).
   authenticate(req) {
     const presented = this.requestToken(req);
     if (!presented) return null;
     if (presented === this.token) {
-      return { scope: "admin", keyId: "default" };
+      return { scope: "admin", keyId: "default", session: null };
     }
     const record = this.apiKeyStore.findByPlaintext(presented);
     if (!record || record.revoked) return null;
     this.apiKeyStore.touch(record.id);
-    return { scope: record.scope, keyId: record.id };
+    return { scope: record.scope, keyId: record.id, session: record.session || null };
+  }
+
+  // Phase 5 — resolve the session a request targets from its
+  // X-WA-Session header (absent = the default session) and check it
+  // against this daemon and the authenticated key. Returns
+  // { ok: true, session } or { ok: false, status, error } with the
+  // fail() payload to answer with.
+  resolveRequestSession(req, auth) {
+    const { DEFAULT_SESSION, isValidSessionName } = require("../config/sessions");
+    const raw = req.headers["x-wa-session"];
+    const requested =
+      raw === undefined || raw === null || String(raw).trim() === ""
+        ? DEFAULT_SESSION
+        : String(raw).trim();
+    if (!isValidSessionName(requested)) {
+      return {
+        ok: false,
+        status: 400,
+        error: fail(
+          "INVALID_SESSION",
+          `Invalid session name "${requested}": must match /^[a-z0-9][a-z0-9_-]{0,31}$/ (lowercase letters, digits, _ and -, 1-32 characters).`
+        ),
+      };
+    }
+    if (requested !== this.sessionName) {
+      return {
+        ok: false,
+        status: 404,
+        error: fail(
+          "SESSION_NOT_FOUND",
+          `Session "${requested}" is not served by this daemon (this daemon serves session "${this.sessionName}"). ` +
+            `Each session runs its own daemon on its own port — see \`wa sessions list\`.`
+        ),
+      };
+    }
+    if (auth.session && auth.session !== requested) {
+      return {
+        ok: false,
+        status: 404,
+        error: fail(
+          "SESSION_NOT_FOUND",
+          `This API key is scoped to session "${auth.session}" and cannot access session "${requested}".`
+        ),
+      };
+    }
+    return { ok: true, session: requested };
   }
 
   // Phase 4 — scoped API key management handlers (admin only).
@@ -414,9 +481,35 @@ class DaemonServer {
   }
 
   handleKeysCreate(res, body) {
-    const { name, scope } = body || {};
+    const { name, scope, session } = body || {};
+    // Phase 5: a key may be bound to a session at creation. The binding
+    // must name this daemon's own session — keys for another session are
+    // created on that session's daemon (its keys file is separate).
+    if (session !== undefined && session !== null && String(session) !== "") {
+      const { isValidSessionName } = require("../config/sessions");
+      if (!isValidSessionName(String(session))) {
+        return this.json(
+          res,
+          400,
+          fail(
+            "INVALID_SESSION",
+            `Invalid session name "${session}": must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`
+          )
+        );
+      }
+      if (String(session) !== this.sessionName) {
+        return this.json(
+          res,
+          400,
+          fail(
+            "INVALID_SESSION",
+            `Cannot create a key for session "${session}" on this daemon: this daemon serves session "${this.sessionName}". Create it on that session's daemon instead.`
+          )
+        );
+      }
+    }
     try {
-      const { key, plaintext } = this.apiKeyStore.create({ name, scope });
+      const { key, plaintext } = this.apiKeyStore.create({ name, scope, session });
       return this.json(res, 201, ok({ key, plaintext }));
     } catch (err) {
       const code = String((err && err.message) || "").includes("Invalid scope")
@@ -449,6 +542,8 @@ class DaemonServer {
   statusPayload() {
     return {
       state: this.service.state,
+      // Phase 5 — which session this daemon serves.
+      session: this.sessionName,
       account: this.service.account,
       lastError: this.service.lastError,
       // Phase 3 — session health: epoch-ms timestamps (null when never).

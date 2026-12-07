@@ -80,7 +80,8 @@ class TuiApi {
     if (!this.connected()) return () => {};
     const { get } = require("http");
     const url = new URL(ROUTES.RECEIVE, this.base);
-    const req = get(url, { headers: { "x-wa-token": this.token } }, (res) => {
+    // Phase 5: name the session, as in transport.request.
+    const req = get(url, { headers: { "x-wa-token": this.token, "x-wa-session": process.env.WA_SESSION || "session" } }, (res) => {
       res.setEncoding("utf8");
       let buf = "";
       res.on("data", (chunk) => {

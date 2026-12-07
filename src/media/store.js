@@ -11,7 +11,13 @@ const {
   DEFAULT_RETENTION_DAYS,
 } = require("./constants");
 
-const MEDIA_INDEX_FILE = path.join(paths.dataDir, "media_index.json");
+// Phase 5: the index path is resolved at call time, not require time, so
+// it follows the active session (paths.dataDir is a lazy getter — a
+// module-load-time constant would freeze the session that happened to be
+// active when this file was first required).
+function getMediaIndexFile() {
+  return path.join(paths.dataDir, "media_index.json");
+}
 
 /**
  * Format bytes into human-readable string.
@@ -111,7 +117,7 @@ function computeFileSha256(filePath) {
  * Read the persistent media index (mapping messageId -> downloaded file info).
  */
 function loadMediaIndex(customIndexFile = null) {
-  const targetFile = customIndexFile || MEDIA_INDEX_FILE;
+  const targetFile = customIndexFile || getMediaIndexFile();
   try {
     if (fs.existsSync(targetFile)) {
       const raw = fs.readFileSync(targetFile, "utf8");
@@ -125,7 +131,7 @@ function loadMediaIndex(customIndexFile = null) {
  * Save persistent media index atomically.
  */
 function saveMediaIndex(index, customIndexFile = null) {
-  const targetFile = customIndexFile || MEDIA_INDEX_FILE;
+  const targetFile = customIndexFile || getMediaIndexFile();
   try {
     const dir = path.dirname(targetFile);
     if (!fs.existsSync(dir)) {

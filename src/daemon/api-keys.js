@@ -7,7 +7,8 @@
 // them the daemon's master key. Keys live only on the server, in
 // `.data/api-keys.json` (mode 0600). Only the SHA-256 hash of a key is
 // ever stored; the plaintext is generated once, shown once, and never
-// logged or written to disk.
+// logged or written to disk. Phase 5 adds an optional `session` field to
+// each record: a key bound to a session may only access that session.
 //
 // The existing WA_API_KEY / stored daemon token remains the default admin
 // key for backwards compatibility: when no keys file exists it is the
@@ -51,12 +52,17 @@ function isValidScope(scope) {
 }
 
 // The public view of a stored record: everything the list endpoint and
-// the CLI may show. Never includes keyHash or any plaintext.
+// the CLI may show. Never includes keyHash or any plaintext. Phase 5: a
+// key may carry an optional `session` — when set, the key may only access
+// that session (a request for any other session answers
+// 404 SESSION_NOT_FOUND); when absent, the key may access whichever
+// session's daemon reads this keys file.
 function publicKey(record) {
   return {
     id: record.id,
     name: record.name,
     scope: record.scope,
+    session: record.session || null,
     createdAt: record.createdAt,
     lastUsedAt: record.lastUsedAt,
     revoked: record.revoked,
@@ -130,7 +136,7 @@ class ApiKeyStore {
     return keys.find((k) => k.id === id) || null;
   }
 
-  create({ name, scope }) {
+  create({ name, scope, session }) {
     if (typeof name !== "string" || name.trim() === "") {
       throw new Error("Key `name` is required (e.g. --name crm-read-only).");
     }
@@ -139,12 +145,23 @@ class ApiKeyStore {
         `Invalid scope "${scope}": expected one of ${SCOPES.join(", ")}.`
       );
     }
+    // Phase 5: an optional session binding. A malformed name is rejected
+    // here, before anything is stored.
+    let sessionValue = null;
+    if (session !== undefined && session !== null && String(session) !== "") {
+      const { isValidSessionName, invalidSessionError } = require("../config/sessions");
+      if (!isValidSessionName(String(session))) {
+        throw invalidSessionError(String(session));
+      }
+      sessionValue = String(session);
+    }
     const plaintext = generatePlaintextKey();
     const now = new Date().toISOString();
     const record = {
       id: generateKeyId(),
       name: name.trim(),
       scope,
+      session: sessionValue,
       keyHash: sha256Hex(plaintext),
       createdAt: now,
       lastUsedAt: null,
