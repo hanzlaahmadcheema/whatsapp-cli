@@ -108,6 +108,17 @@ function normalizeStoredMessage(summary) {
     type: summary.type || (summary.hasMedia ? "media" : "chat"),
     quotedMsg: summary.quotedMsg || null,
     hasQuotedMsg: Boolean(summary.hasQuotedMsg || summary.quotedMsg),
+    // Phase 7 — when the stored message is a reply that matched live
+    // pending options, the normalised reply is kept alongside the raw
+    // message: { optionId, label, originalMessageId }. Absent otherwise.
+    interactiveReply:
+      summary.interactiveReply && typeof summary.interactiveReply === "object"
+        ? {
+            optionId: summary.interactiveReply.optionId || null,
+            label: summary.interactiveReply.label || null,
+            originalMessageId: summary.interactiveReply.originalMessageId || null,
+          }
+        : null,
     ack: typeof summary.ack === "number" ? summary.ack : null,
     mimetype: summary.mimetype || null,
     filename: summary.filename || null,

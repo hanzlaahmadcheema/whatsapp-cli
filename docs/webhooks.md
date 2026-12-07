@@ -96,6 +96,7 @@ All outgoing webhook payloads follow a consistent, platform-independent JSON sch
 | `media.received` | Inbound message containing image, document, audio, or video | `messageId`, `chatId`, `chatName`, `from`, `senderName`, `caption`, `type`, `media: { mimetype, filename, filesize, hasMedia: true }` |
 | `message.ack` | Read receipt or delivery status update for an outbound message | `messageId`, `chatId`, `ack` (1: sent, 2: delivered, 3: read, 4: played), `ackName` (`"sent"`, `"delivered"`, `"read"`) |
 | `message.updated` | Message edited or revoked by sender | `messageId`, `chatId`, `updateType` (`"edit"` or `"revoke"`), `body`, `timestamp` |
+| `interactive_reply` | Inbound reply (`1`, `2`, … or the label text) to an emulated buttons/lists message (Phase 7) | `messageId`, `chatId`, `chatName`, `from`, `senderName`, `body`, `timestamp`, `optionId`, `label`, `originalMessageId` |
 | `session.state` | Daemon WhatsApp connection state transition | `state` (`"ready"`, `"connecting"`, `"syncing"`, `"logged_out"`, `"error"`), `previousState`, `details` |
 | `webhook.test` | Triggered via `wa webhook test <id>` or `POST /webhooks/:id/test` | `message`, `endpointId`, `endpointName` |
 

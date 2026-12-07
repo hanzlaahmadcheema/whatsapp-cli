@@ -230,6 +230,30 @@ class DaemonServer {
     if (pathname === ROUTES.SEND && method === "POST") {
       return this.withBody(req, res, (body) => this.handleSend(res, body));
     }
+    // Phase 7 — polls: POST /send-poll {to, question, options, allowMultiple?}.
+    if (pathname === ROUTES.SEND_POLL && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleSendPoll(res, body));
+    }
+    // Phase 7 — profile: GET /profile, POST /profile {name?, about?}.
+    if (pathname === ROUTES.PROFILE && method === "GET") {
+      return this.handleProfileGet(res);
+    }
+    if (pathname === ROUTES.PROFILE && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleProfileUpdate(res, body));
+    }
+    // Phase 7 — typing/recording state: POST /chat/:id/typing
+    // {typing} and POST /chat/:id/recording. The :id is a URL-encoded
+    // chat JID. These sit beside the body-based /chat/seen and
+    // /chat/archive routes above (matched by exact pathname, so the
+    // path-id pattern here cannot shadow them).
+    const chatStateRoute = this.matchChatStateRoute(pathname);
+    if (chatStateRoute && method === "POST") {
+      const { id, action } = chatStateRoute;
+      if (action === "typing") {
+        return this.withBody(req, res, (body) => this.handleChatTyping(res, id, body));
+      }
+      return this.handleChatRecording(res, id);
+    }
     if (pathname === ROUTES.SEND_MEDIA && method === "POST") {
       // Media uploads carry base64 payloads and keep their existing (uncapped)
       // behaviour; the generic JSON body cap does not apply here.
@@ -390,6 +414,19 @@ class DaemonServer {
     }
 
     return this.json(res, 404, fail("NOT_FOUND", `No route for ${method} ${pathname}`));
+  }
+
+  // Phase 7 — matches /chat/:id/typing and /chat/:id/recording.
+  // Returns { id, action } or null. The :id is a URL-encoded chat JID.
+  matchChatStateRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "chat" || parts.length !== 3) return null;
+    if (parts[2] !== "typing" && parts[2] !== "recording") return null;
+    try {
+      return { id: decodeURIComponent(parts[1]), action: parts[2] };
+    } catch {
+      return null;
+    }
   }
 
   // Matches /messages/:id and /messages/:id/:action (react|edit|seen).
@@ -604,11 +641,55 @@ class DaemonServer {
   }
 
   async handleSend(res, body) {
-    const { to, message, quotedMessageId } = body || {};
+    const { to, message, quotedMessageId, options } = body || {};
     if (!to || !message) {
       return this.json(res, 400, fail("BAD_REQUEST", "`to` and `message` are required"));
     }
-    const result = await this.service.send({ to, body: message, quotedMessageId });
+    const result = await this.service.send({ to, body: message, quotedMessageId, options });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /send-poll {to, question, options: [2–12 strings],
+  // allowMultiple?}: native poll via whatsapp-web.js 1.34.7.
+  async handleSendPoll(res, body) {
+    const { to, question, options, allowMultiple } = body || {};
+    if (!to || !question || !options) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`to`, `question` and `options` are required"));
+    }
+    const result = await this.service.sendPoll({ to, question, options, allowMultiple });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — GET /profile: the linked account's {number, name, about}.
+  async handleProfileGet(res) {
+    const result = await this.service.getProfile();
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /profile {name?, about?}: update the display name
+  // and/or about text. At least one field is required.
+  async handleProfileUpdate(res, body) {
+    const { name, about } = body || {};
+    if (name === undefined && about === undefined) {
+      return this.json(res, 400, fail("BAD_REQUEST", "Provide `name` and/or `about` to update."));
+    }
+    const result = await this.service.updateProfile({ name, about });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /chat/:id/typing {typing: true|false}.
+  async handleChatTyping(res, chatId, body) {
+    const { typing } = body || {};
+    if (typeof typing !== "boolean") {
+      return this.json(res, 400, fail("BAD_REQUEST", "`typing` is required and must be true or false."));
+    }
+    const result = await this.service.setTyping({ chatId, typing });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /chat/:id/recording (no body needed).
+  async handleChatRecording(res, chatId) {
+    const result = await this.service.setRecording({ chatId });
     return this.json(res, this.resultStatus(result), result);
   }
 
