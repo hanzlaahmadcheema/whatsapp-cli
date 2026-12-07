@@ -231,11 +231,25 @@ class DaemonServer {
       return this.handleResume(res);
     }
 
+    // Phase 2 — durable replay + delivery status (GET only; the POST /
+    // DELETE actions below are Phase 1). GET /messages lists the durable
+    // store, GET /messages/:id returns one stored message,
+    // GET /messages/:id/status returns outbound delivery state.
+    if (pathname === ROUTES.MESSAGES && method === "GET") {
+      return this.handleMessagesList(req, res);
+    }
+
     // RESTful message actions (Phase 1): /messages/:id/react|edit|seen,
     // DELETE /messages/:id. The :id is a URL-encoded serialized message id.
     const messageAction = this.matchMessageRoute(pathname);
     if (messageAction) {
       const { id, action } = messageAction;
+      if (action === "status" && method === "GET") {
+        return this.handleMessageStatus(res, id);
+      }
+      if (!action && method === "GET") {
+        return this.handleMessageGet(res, id);
+      }
       if (action === "react" && method === "POST") {
         return this.withBody(req, res, (body) => this.handleMessageReact(res, id, body));
       }
@@ -372,6 +386,51 @@ class DaemonServer {
   async handleMessageSeen(res, messageId) {
     const result = await this.service.markMessageSeen({ messageId });
     return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 2 — replay over the durable inbound store.
+  // GET /messages?since=<unix-seconds>&chatId=<jid>&limit=<1-100, default 50>&offset=
+  // Returns stored messages in timestamp order (oldest first).
+  async handleMessagesList(req, res) {
+    const qs = new URL(req.url, "http://x").searchParams;
+    const sinceRaw = qs.get("since");
+    const chatId = qs.get("chatId") || undefined;
+    let since;
+    if (sinceRaw !== null) {
+      since = Number(sinceRaw);
+      if (!Number.isFinite(since)) {
+        return this.json(res, 400, fail("BAD_REQUEST", "`since` must be a unix timestamp in seconds."));
+      }
+    }
+    const limitRaw = qs.get("limit");
+    let limit = limitRaw === null ? 50 : parseInt(limitRaw, 10);
+    if (!Number.isFinite(limit)) limit = 50;
+    limit = Math.max(1, Math.min(limit, 100));
+    const offsetRaw = qs.get("offset");
+    let offset = offsetRaw === null ? 0 : parseInt(offsetRaw, 10);
+    if (!Number.isFinite(offset)) offset = 0;
+    offset = Math.max(0, offset);
+    const result = this.service.getStoredMessages({ since, chatId, limit, offset });
+    return this.json(res, 200, ok(result));
+  }
+
+  // Phase 2 — GET /messages/:id: one stored message, 404 when absent.
+  async handleMessageGet(res, messageId) {
+    const message = this.service.getStoredMessage(messageId);
+    if (!message) {
+      return this.json(res, 404, fail("NOT_FOUND", `Message with ID "${messageId}" was not found in the stored messages.`));
+    }
+    return this.json(res, 200, ok({ message }));
+  }
+
+  // Phase 2 — GET /messages/:id/status: outbound delivery state, 404 when
+  // the id was never sent through this daemon.
+  async handleMessageStatus(res, messageId) {
+    const status = this.service.getDeliveryStatus(messageId);
+    if (!status) {
+      return this.json(res, 404, fail("NOT_FOUND", `No delivery record for message "${messageId}": it was never sent through this daemon.`));
+    }
+    return this.json(res, 200, ok(status));
   }
 
   async handleSendMedia(res, body) {

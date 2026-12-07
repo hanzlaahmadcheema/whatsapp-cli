@@ -16,6 +16,8 @@ const ROUTES = Object.freeze({
   // POST /messages/:id/react, DELETE /messages/:id/react,
   // POST /messages/:id/edit, DELETE /messages/:id,
   // POST /messages/:id/seen (see service.js: not supported by wwebjs 1.34.7).
+  // Phase 2 adds GET /messages (replay), GET /messages/:id (one stored
+  // message) and GET /messages/:id/status (outbound delivery state).
   MESSAGES: "/messages",
   SEND_MEDIA: "/send-media",
   MEDIA_INFO: "/media/info",

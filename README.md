@@ -182,7 +182,10 @@ rate limiting (60/min, `WA_RATE_LIMIT_PER_MIN`), a JSON body cap (1 MB,
 default). A `Dockerfile`, `docker-compose.yml`, and `Caddyfile.example`
 (reverse proxy with automatic HTTPS — the recommended public path) ship in
 the repo root. With no flags and no env vars the daemon stays loopback-only,
-exactly as before.
+exactly as before. Messages are durably stored under `.data/messages.jsonl`,
+so a restarted client can replay missed messages with
+`GET /messages?since=<unix-seconds>` and check outbound delivery with
+`GET /messages/:id/status`.
 
 ---
 
