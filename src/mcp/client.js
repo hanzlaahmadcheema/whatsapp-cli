@@ -527,10 +527,101 @@ class WhatsAppMcpClient {
       throw new Error(`Get media info failed: ${(res.error && res.error.message) || "Unknown error"}`);
     }
 
+    const media = res.media;
+    if (
+      media &&
+      (media.type === "audio" ||
+        media.type === "ptt" ||
+        (media.mimetype && media.mimetype.startsWith("audio/")))
+    ) {
+      try {
+        const transRes = await request(
+          base,
+          token,
+          "GET",
+          `${ROUTES.TRANSCRIPTION}/${encodeURIComponent(messageId.trim())}`,
+          null,
+          { timeout: 3000 }
+        );
+        if (transRes && transRes.ok && transRes.transcript) {
+          media.transcript = transRes.transcript;
+        }
+      } catch (_) {}
+    }
+
     return {
       ok: true,
-      media: res.media,
+      media,
     };
+  }
+
+  async getTranscript(messageId) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+      throw new Error("Valid message ID is required to get transcript.");
+    }
+
+    const { base, token } = await this.getConnection();
+    const res = await request(
+      base,
+      token,
+      "GET",
+      `${ROUTES.TRANSCRIPTION}/${encodeURIComponent(messageId.trim())}`,
+      null,
+      { timeout: 10000 }
+    );
+
+    if (!res.ok) {
+      throw new Error(`Get transcript failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+
+    return {
+      ok: true,
+      transcript: res.transcript,
+    };
+  }
+
+  async listTranscripts({ limit = 50, offset = 0, status = null, chatId = null } = {}) {
+    const { base, token } = await this.getConnection();
+    const query = { limit: String(limit), offset: String(offset) };
+    if (status) query.status = status;
+    if (chatId) query.chatId = chatId;
+
+    const res = await request(
+      base,
+      token,
+      "GET",
+      `${ROUTES.TRANSCRIPTION}/list`,
+      null,
+      { query, timeout: 10000 }
+    );
+
+    if (!res.ok) {
+      throw new Error(`List transcripts failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+
+    return res;
+  }
+
+  async retryTranscription(messageId) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+      throw new Error("Valid message ID is required to retry transcription.");
+    }
+
+    const { base, token } = await this.getConnection();
+    const res = await request(
+      base,
+      token,
+      "POST",
+      `${ROUTES.TRANSCRIPTION}/retry`,
+      { messageId: messageId.trim() },
+      { timeout: 10000 }
+    );
+
+    if (!res.ok) {
+      throw new Error(`Retry transcription failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+
+    return res;
   }
 
   async search(options = {}) {

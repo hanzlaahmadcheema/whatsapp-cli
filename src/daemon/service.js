@@ -8,6 +8,10 @@ const { ok, fail } = require("../ipc/protocol");
 const stateStore = require("../store/state");
 const { ContactCache, enrichMessageSummary, messageSummary } = require("../conversation");
 
+function legacyMessageSummary(m, opts = {}) {
+  return enrichMessageSummary(m, opts);
+}
+
 class WhatsAppService extends EventEmitter {
   constructor(opts = {}) {
     super();
@@ -15,17 +19,28 @@ class WhatsAppService extends EventEmitter {
     this.controller = new Controller(opts);
     this.state = STATE.UNLINKED;
     this.lastError = null;
+    this.latestQr = null;
     this.account = null;
     this._contactCache = new ContactCache();
     this._subscribers = new Set();
     this._heartbeatTimer = setInterval(() => this._checkHeartbeat(), 30000);
+    if (this._heartbeatTimer && typeof this._heartbeatTimer.unref === "function") {
+      this._heartbeatTimer.unref();
+    }
 
     this.controller.on("state", (s) => {
       this.state = s;
       this.broadcast({ event: "state", state: s });
     });
+    this.controller.on("qr", (qr) => {
+      this.latestQr = qr;
+      this.state = STATE.LINKING;
+      this.broadcast({ event: "qr", qr });
+      this.broadcast({ event: "state", state: STATE.LINKING });
+    });
     this.controller.on("logged_out", () => {
       this.state = STATE.LOGGED_OUT;
+      this.latestQr = null;
       this.lastError = "Session logged out. Run `wa login` to re-link.";
       this.broadcast({ event: "logged_out" });
       stateStore.update({ state: STATE.LOGGED_OUT });
@@ -38,11 +53,13 @@ class WhatsAppService extends EventEmitter {
       }
     });
     this.controller.on("ready", () => {
+      this.latestQr = null;
       this.lastError = null;
       this.refreshAccountInfo();
       this.refreshContactsCache().catch(() => {});
     });
     this.controller.on("recovery_success", ({ attempt }) => {
+      this.latestQr = null;
       this.lastError = null;
       this.refreshAccountInfo();
       this.refreshContactsCache().catch(() => {});
@@ -67,7 +84,10 @@ class WhatsAppService extends EventEmitter {
     // over SSE. The sub-controller also emits "state" so only wire one path.
     const client = this.controller.client;
     client.on("qr", (qr) => {
+      this.latestQr = qr;
+      this.state = STATE.LINKING;
       this.broadcast({ event: "qr", qr });
+      this.broadcast({ event: "state", state: STATE.LINKING });
     });
     client.on("ready", () => {
       this.lastError = null;
@@ -220,6 +240,9 @@ class WhatsAppService extends EventEmitter {
   }
 
   async _checkHeartbeat() {
+    if (this.state === STATE.LINKING) {
+      return;
+    }
     if (this.state === STATE.ERROR) {
       await this.recoverFromFrameFailure("heartbeat_error_recovery");
       return;
@@ -228,7 +251,7 @@ class WhatsAppService extends EventEmitter {
     try {
       await this.withClient("heartbeat", () => this.client.getState());
     } catch (err) {
-      // withClient intercepts timeouts and triggers recoverFromFrameFailure automatically.
+      // withClient intercepts true frame errors and triggers recoverFromFrameFailure automatically.
     }
   }
 
@@ -482,6 +505,13 @@ class WhatsAppService extends EventEmitter {
 
       if (typeof msg.downloadMedia !== "function") {
         return fail("NOT_SUPPORTED", "Client message does not support downloadMedia.");
+      }
+
+      if (this.client.interface && typeof this.client.interface.openChatWindow === "function") {
+        try {
+          const chatId = (msg.id && msg.id.remote) || msg.from;
+          if (chatId) await this.client.interface.openChatWindow(chatId);
+        } catch (_) {}
       }
 
       const media = await this.withClient("downloadMedia", () => msg.downloadMedia(), 60000);

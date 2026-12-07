@@ -36,6 +36,11 @@ class Controller extends EventEmitter {
   }
 
   _wireClient(client) {
+    client.on("qr", (qr) => {
+      this.state = STATE.LINKING;
+      this.emit("state", STATE.LINKING);
+      this.emit("qr", qr);
+    });
     client.on("state", (s) => {
       if (s === STATE.READY) {
         // WhatsApp Web reported ready, but probe first to verify operability
@@ -46,10 +51,18 @@ class Controller extends EventEmitter {
       this.state = s;
       this.emit("state", s);
     });
-    client.on("authenticated", () => this.handleReadinessProbe());
+    client.on("authenticated", () => {
+      this.state = STATE.SYNCING;
+      this.emit("state", STATE.SYNCING);
+    });
     client.on("disconnect", ({ isLogout }) => {
-      if (isLogout) this.emit("logged_out");
-      else this.scheduleReconnect();
+      if (isLogout) {
+        this.state = STATE.LOGGED_OUT;
+        this.emit("state", STATE.LOGGED_OUT);
+        this.emit("logged_out");
+      } else {
+        this.scheduleReconnect();
+      }
     });
   }
 
@@ -73,6 +86,9 @@ class Controller extends EventEmitter {
 
   async handleReadinessProbe() {
     if (this._probePromise) return this._probePromise;
+    if (this.state === STATE.LINKING || (this.client && this.client.state === STATE.LINKING)) {
+      return false;
+    }
     this._probePromise = (async () => {
       try {
         const usable = await isClientUsable(this.client.client, {
@@ -204,6 +220,13 @@ class Controller extends EventEmitter {
           } catch (_) {}
 
           await this.initializeClient();
+
+          // If client is waiting for QR code scan (LINKING or has latestQr),
+          // recovery succeeded in starting the client; do not treat missing chats as probe failure!
+          if (this.state === STATE.LINKING || (this.client && this.client.latestQr)) {
+            this._attempts = 0;
+            return true;
+          }
 
           // After initialization, probe operability before considering recovery successful
           const usable = await this.handleReadinessProbe();

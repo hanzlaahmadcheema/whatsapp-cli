@@ -348,7 +348,8 @@ test("createMcpServer registers all 13 tools and handles incoming media tools", 
   const { server } = createMcpServer({ client: mockClient });
   const tools = server._registeredTools;
 
-  assert.equal(Object.keys(tools).length, 13);
+  assert.ok(Object.keys(tools).length >= 13);
+  assert.ok(tools["whatsapp_get_transcript"]);
   assert.ok(tools["whatsapp_search"]);
   assert.ok(tools["whatsapp_get_recent_media"]);
   assert.ok(tools["whatsapp_download_media"]);

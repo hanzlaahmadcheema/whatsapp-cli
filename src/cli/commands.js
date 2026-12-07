@@ -6,6 +6,7 @@ const { toJid, isGroupJid, shortJid } = require("../ipc/jid");
 const { ROUTES } = require("../ipc/protocol");
 const { pc, EMOJI, header, section, pair, table, delimiter } = require("./lib/theme");
 const { cmdWebhook } = require("./webhook");
+const { cmdTranscribe } = require("./transcribe");
 
 async function getDaemon() {
   return ensureDaemon();
@@ -13,7 +14,6 @@ async function getDaemon() {
 
 async function cmdLogin() {
   const { base, token } = await getDaemon();
-  process.stdout.write(pc.dim("Waiting for QR from daemon...\n"));
 
   const res = await request(base, token, "GET", ROUTES.STATUS);
   if (res.ok && res.state === "ready") {
@@ -21,11 +21,22 @@ async function cmdLogin() {
     return;
   }
 
-  await streamLogin(base, token);
+  let initialQr = null;
+  if (res.ok && res.qr) {
+    initialQr = res.qr;
+    console.log(`\n${pc.bold(pc.yellow("Scan this QR code with WhatsApp:"))}\n`);
+    qrcode.generate(res.qr, { small: true });
+  } else {
+    process.stdout.write(pc.dim("Waiting for QR from daemon...\n"));
+  }
+
+  await streamLogin(base, token, initialQr);
 }
 
-function streamLogin(base, token) {
+function streamLogin(base, token, initialQr = null) {
   return new Promise((resolve, reject) => {
+    let lastRenderedQr = initialQr;
+    let loggedOutPrinted = false;
     const { get } = require("http");
     const url = new URL(ROUTES.LOGIN, base);
     const req = get(
@@ -65,12 +76,16 @@ function streamLogin(base, token) {
           resolve();
         } else if (data.event === "qr" || (data.event === "state" && data.state === "linking")) {
           const qr = data.qr || (data.event === "qr" ? data.qr : null);
-          if (data.qr) {
+          if (qr && qr !== lastRenderedQr) {
+            lastRenderedQr = qr;
             console.log(`\n${pc.bold(pc.yellow("Scan this QR code with WhatsApp:"))}\n`);
-            qrcode.generate(data.qr, { small: true });
+            qrcode.generate(qr, { small: true });
           }
         } else if (data.event === "logged_out") {
-          console.log(`${EMOJI.fail} ${pc.red("Session logged out.")}`);
+          if (!loggedOutPrinted) {
+            loggedOutPrinted = true;
+            console.log(`${EMOJI.fail} ${pc.red("Session logged out.")}`);
+          }
         } else if (data.event === "auth_failure") {
           console.log(`${EMOJI.fail} ${pc.red("Authentication failed:")} ${data.message || ""}`);
         }
@@ -313,6 +328,9 @@ async function cmdContacts(argv) {
 }
 
 async function cmdHistory(argv) {
+  if (argv && (argv.flags.follow || argv.flags.f || argv.flags.live)) {
+    return cmdChat(argv);
+  }
   const { base, token } = await getDaemon();
   const target = argv.positional[0];
   if (!target) {
@@ -344,7 +362,10 @@ async function cmdHistory(argv) {
   console.log(table(rows) + "\n");
 }
 
-async function cmdReceive() {
+async function cmdReceive(argv) {
+  if (argv && argv.positional && argv.positional.length > 0) {
+    return cmdChat(argv);
+  }
   const { base, token } = await getDaemon();
   const oneShot = process.argv.includes("--once");
   process.stdout.write(`${pc.bold(pc.magenta("●"))} ${pc.dim("Watching for incoming messages...")} ${pc.dim("Ctrl-C to stop")}\n`);
@@ -402,6 +423,107 @@ async function cmdMcp() {
   await startMcpServer();
 }
 
+async function cmdChat(argv) {
+  const { base, token } = await getDaemon();
+  let target = argv.positional[0];
+  if (!target) {
+    target = "923266900001";
+  }
+  let jid;
+  try {
+    jid = toJid(target);
+  } catch (err) {
+    console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
+    process.exit(2);
+  }
+
+  const matchJids = new Set([
+    target,
+    shortJid(target),
+    jid,
+    shortJid(jid),
+  ]);
+  const targetDigits = String(target).replace(/[^\d]/g, "");
+
+  let contactName = "";
+  try {
+    const contactsRes = await request(base, token, "GET", ROUTES.CONTACTS);
+    const contacts = (contactsRes.ok && contactsRes.contacts) || [];
+    for (const c of contacts) {
+      const cNumber = c.number ? String(c.number).replace(/[^\d]/g, "") : "";
+      const cShort = shortJid(c.id);
+      const isMatch =
+        (cNumber && targetDigits && cNumber === targetDigits) ||
+        cShort === target ||
+        c.id === target ||
+        c.id === jid;
+
+      if (isMatch) {
+        if (c.name && !contactName) contactName = c.name;
+        if (c.id) {
+          matchJids.add(c.id);
+          matchJids.add(shortJid(c.id));
+        }
+        if (c.number) {
+          matchJids.add(c.number);
+          matchJids.add(`${c.number}@c.us`);
+        }
+      }
+    }
+  } catch (_) {}
+
+  const seenIds = new Set();
+  const displayTarget = contactName ? `${contactName} (${shortJid(jid)})` : shortJid(jid);
+  process.stdout.write(
+    `${pc.bold(pc.magenta("●"))} ${pc.dim(`Watching live chat for ${pc.bold(displayTarget)} (incoming & outgoing)...`)} ${pc.dim("Ctrl-C to stop")}\n`
+  );
+
+  await new Promise((resolve) => {
+    const { get } = require("http");
+    const url = new URL(ROUTES.RECEIVE, base);
+    const req = get(url, { headers: { "x-wa-token": token } }, (res) => {
+      res.setEncoding("utf8");
+      let buf = "";
+      res.on("data", (chunk) => {
+        buf += chunk;
+        const parts = buf.split("\n\n");
+        buf = parts.pop();
+        for (const part of parts) {
+          const line = part.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          try {
+            const data = JSON.parse(line.slice(6));
+            if (data.event === "message") {
+              const dataChatId = data.chatId || "";
+              const dataChatShort = dataChatId ? shortJid(dataChatId) : "";
+              const dataFrom = data.from || "";
+              const dataFromShort = dataFrom ? shortJid(dataFrom) : "";
+              const dataTo = data.to || "";
+              const dataToShort = dataTo ? shortJid(dataTo) : "";
+
+              const matchesChat =
+                (dataChatId && (matchJids.has(dataChatId) || matchJids.has(dataChatShort))) ||
+                (dataFrom && (matchJids.has(dataFrom) || matchJids.has(dataFromShort))) ||
+                (dataTo && (matchJids.has(dataTo) || matchJids.has(dataToShort)));
+
+              if (!matchesChat) continue;
+
+              if (data.id && seenIds.has(data.id)) continue;
+              if (data.id) seenIds.add(data.id);
+
+              const isMe = data.fromMe || data.from === "me";
+              const d = data.timestamp ? new Date(data.timestamp * 1000).toLocaleString() : "";
+              const who = isMe ? pc.green("me") : pc.cyan(contactName || shortJid(data.author || data.from) || "?");
+              console.log(`${pc.dim(d)}  ${who}: ${pc.bold(data.body || "")}`);
+            }
+          } catch (_) {}
+        }
+      });
+      res.on("end", resolve);
+    });
+    req.on("error", resolve);
+  });
+}
 
 async function cmdReconnect() {
   const { base, token } = await getDaemon();
@@ -502,8 +624,39 @@ async function cmdAutostart(argv) {
 
   if (action === "enable") {
     fs.mkdirSync(systemdUserDir, { recursive: true });
-    fs.copyFileSync(trayServiceSrc, trayServiceDest);
-    fs.copyFileSync(daemonServiceSrc, daemonServiceDest);
+    const daemonUnit = `[Unit]
+Description=WhatsApp CLI Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${paths.root}
+ExecStart=${process.execPath} ${path.join(paths.root, "src/daemon/index.js")} --foreground
+Restart=on-failure
+RestartSec=5s
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=default.target
+`;
+    const trayUnit = `[Unit]
+Description=WhatsApp CLI System Tray Manager
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=${paths.root}
+ExecStart=/usr/bin/python3 ${path.join(paths.root, "src/tray/manager.py")}
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target
+`;
+    fs.writeFileSync(trayServiceDest, trayUnit, "utf8");
+    fs.writeFileSync(daemonServiceDest, daemonUnit, "utf8");
     try {
       execSync("systemctl --user daemon-reload", { stdio: "ignore" });
       execSync("systemctl --user enable whatsapp-tray.service", { stdio: "ignore" });
@@ -528,6 +681,7 @@ async function cmdAutostart(argv) {
       process.exit(1);
     }
   } else {
+    // status
     const settings = loadSettings();
     let trayEnabled = false;
     let daemonEnabled = false;
@@ -881,6 +1035,8 @@ const handlers = {
   "send-doc": cmdSendFile,
   document: cmdSendFile,
   file: cmdSendFile,
+  chat: cmdChat,
+  live: cmdChat,
   media: cmdMedia,
   "download-media": cmdDownloadMedia,
   download: cmdDownloadMedia,
@@ -888,6 +1044,8 @@ const handlers = {
   find: cmdSearch,
   webhook: cmdWebhook,
   webhooks: cmdWebhook,
+  transcribe: cmdTranscribe,
+  transcription: cmdTranscribe,
   tray: cmdTray,
   reconnect: cmdReconnect,
   autostart: cmdAutostart,

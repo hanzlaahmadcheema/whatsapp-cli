@@ -6,9 +6,17 @@ const { ROUTES, ok, fail, STATE } = require("../ipc/protocol");
 const { generateToken, TOKEN_HEADER } = require("../ipc/token");
 const daemonStore = require("../store/daemon");
 const { handleWebhookRoute } = require("./webhook-routes");
+const { handleTranscriptionRoute } = require("./transcription-routes");
 
 class DaemonServer {
-  constructor({ service, port = 0, host = "127.0.0.1", token = null, webhookDataDir = null }) {
+  constructor({
+    service,
+    port = 0,
+    host = "127.0.0.1",
+    token = null,
+    webhookDataDir = null,
+    transcriptionDataDir = null,
+  }) {
     this.service = service;
     this.host = host;
     this.port = port;
@@ -16,13 +24,16 @@ class DaemonServer {
     this.server = null;
     this.sseClients = new Set();
     this.webhookDataDir = webhookDataDir;
+    this.transcriptionDataDir = transcriptionDataDir;
     this._webhookQueue = null;
     this._webhookBridge = null;
+    this._transcriptionManager = null;
   }
 
   start() {
     this.server = http.createServer((req, res) => this.handle(req, res));
     this.attachWebhookBridge();
+    this.attachTranscriptionManager();
     return new Promise((resolve, reject) => {
       this.server.once("error", reject);
       this.server.listen(this.port, this.host, () => {
@@ -44,7 +55,23 @@ class DaemonServer {
     }
   }
 
+  attachTranscriptionManager() {
+    if (!this._transcriptionManager && this.service) {
+      const { TranscriptionManager } = require("../transcription");
+      this._transcriptionManager = new TranscriptionManager({
+        service: this.service,
+        bridge: this.getWebhookBridge(),
+        dataDir: this.transcriptionDataDir || undefined,
+      });
+      this._transcriptionManager.start();
+    }
+  }
+
   stop() {
+    if (this._transcriptionManager) {
+      this._transcriptionManager.stop();
+      this._transcriptionManager = null;
+    }
     if (this._webhookBridge) {
       this._webhookBridge.stop();
       this._webhookBridge = null;
@@ -55,6 +82,13 @@ class DaemonServer {
     }
     if (this.server) this.server.close();
     this.server = null;
+  }
+
+  getTranscriptionManager() {
+    if (!this._transcriptionManager && this.service) {
+      this.attachTranscriptionManager();
+    }
+    return this._transcriptionManager;
   }
 
   getWebhookBridge() {
@@ -121,6 +155,9 @@ class DaemonServer {
     if (pathname === ROUTES.WEBHOOKS || pathname.startsWith(ROUTES.WEBHOOKS + "/")) {
       return handleWebhookRoute(this, req, res, pathname, method);
     }
+    if (pathname === ROUTES.TRANSCRIPTION || pathname.startsWith(ROUTES.TRANSCRIPTION + "/")) {
+      return handleTranscriptionRoute(this, req, res, pathname, method);
+    }
     if (pathname === ROUTES.CHATS && method === "GET") {
       return this.handleChats(req, res);
     }
@@ -171,6 +208,7 @@ class DaemonServer {
       state: this.service.state,
       account: this.service.account,
       lastError: this.service.lastError,
+      qr: this.service.latestQr || this.service.controller?.client?.latestQr || null,
       nodeVersion: process.version,
       appVersion: require("../../package.json").version,
     };
@@ -332,7 +370,7 @@ class DaemonServer {
   async handleLogout(res) {
     this.service.controller.stop();
     daemonStore.update({ logoutRequested: true });
-    this.broadcast({ event: "logout" });
+    this.service.broadcast({ event: "logout" });
     await this.service.controller.client?.client?.logout?.();
     return this.json(res, 200, ok({ state: STATE.LOGGED_OUT }));
   }
@@ -368,6 +406,24 @@ class DaemonServer {
       connection: "keep-alive",
     });
     res.write(`event: connected\ndata: ${JSON.stringify({ type: eventName, at: Date.now() })}\n\n`);
+
+    if (eventName === "/login") {
+      const currentState = this.service.state;
+      res.write(`event: state\ndata: ${JSON.stringify({ event: "state", state: currentState })}\n\n`);
+      const currentQr = this.service.latestQr || this.service.controller?.client?.latestQr;
+      if (currentQr) {
+        res.write(`event: qr\ndata: ${JSON.stringify({ event: "qr", qr: currentQr })}\n\n`);
+      } else if (
+        currentState === STATE.LOGGED_OUT ||
+        currentState === STATE.ERROR ||
+        currentState === STATE.UNLINKED
+      ) {
+        if (!this.service.recoverPromise && !this.service.controller?._recoveringPromise) {
+          this.service.recoverFromFrameFailure?.("login_requested").catch(() => {});
+        }
+      }
+    }
+
     const unsub = this.service.subscribe((event) => {
       if (res.writableEnded) return;
       res.write(`event: ${event.event || "event"}\ndata: ${JSON.stringify(event)}\n\n`);

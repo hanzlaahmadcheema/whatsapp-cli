@@ -16,6 +16,7 @@ const WEBHOOK_EVENTS = Object.freeze([
   "message.updated",
   "message.ack",
   "media.received",
+  "message.transcribed",
   "session.state",
   "session.qr",
   "webhook.test",

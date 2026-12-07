@@ -19,7 +19,8 @@ ${pc.bold("Commands:")}
   ${pc.cyan("chats")}                List recent chats
   ${pc.cyan("contacts")}             List contacts
   ${pc.cyan("history")} <to>         Show message history for a chat
-${pc.cyan("receive")}               Stream incoming messages (Ctrl-C to stop)
+  ${pc.cyan("chat")} <to>            Live stream a specific chat (incoming & outgoing)
+  ${pc.cyan("receive")}               Stream incoming messages (Ctrl-C to stop)
   ${pc.cyan("logout")}               Force logout / unlink the device
   ${pc.cyan("daemon")}               Show daemon state
   ${pc.cyan("tui")}                  Launch interactive TUI

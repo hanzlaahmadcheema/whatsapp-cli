@@ -494,6 +494,37 @@ function registerTools(server, client) {
       }
     }
   );
+
+  // 14. Get Transcript Tool
+  server.tool(
+    "whatsapp_get_transcript",
+    "Retrieve the Whisper speech-to-text transcription for an incoming audio message or voice note by message ID.",
+    {
+      message_id: z
+        .string()
+        .min(5)
+        .describe("The serialized WhatsApp message ID of the voice note or audio message"),
+    },
+    async ({ message_id }) => {
+      try {
+        const result = await client.getTranscript(message_id);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          isError: false,
+        };
+      } catch (err) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+  );
 }
 
 module.exports = { registerTools };

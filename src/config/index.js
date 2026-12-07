@@ -70,6 +70,9 @@ function buildClientOptions(overrides = {}) {
     webVersion,
     webVersionCache: { type: "local", path: cacheDir },
     authTimeoutMs: overrides.authTimeoutMs || 90000,
+    takeoverOnConflict: false,
+    takeoverTimeoutMs: 10000,
+    userAgent: overrides.userAgent || "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
   };
 }
 

@@ -2,6 +2,7 @@
 
 const CONTACT_SUFFIX = "@c.us";
 const GROUP_SUFFIX = "@g.us";
+const LID_SUFFIX = "@lid";
 
 function stripDigits(input) {
   return String(input).replace(/[^\d]/g, "");
@@ -20,6 +21,10 @@ function isGroupJid(input) {
   return /^[\w-]+@g\.us$/.test(input);
 }
 
+function isLidJid(input) {
+  return /^\d+@lid$/.test(input);
+}
+
 function toContactJid(input) {
   const digits = stripDigits(input);
   if (!isValidNumber(digits)) {
@@ -33,6 +38,7 @@ function toContactJid(input) {
 function toJid(input) {
   if (isContactJid(input)) return input;
   if (isGroupJid(input)) return input;
+  if (isLidJid(input)) return input;
   return toContactJid(input);
 }
 
@@ -43,10 +49,12 @@ function shortJid(jid) {
 module.exports = {
   CONTACT_SUFFIX,
   GROUP_SUFFIX,
+  LID_SUFFIX,
   isValidNumber,
   toContactJid,
   isContactJid,
   isGroupJid,
+  isLidJid,
   toJid,
   shortJid,
 };

@@ -21,6 +21,10 @@ const {
   getFallback,
   setEndpointRules,
   getEndpointRules,
+  addBlockedContact,
+  removeBlockedContact,
+  listBlockedContacts,
+  setBlockBots,
   loadRoutingConfig,
 } = require("../webhook");
 
@@ -232,6 +236,78 @@ async function handleWebhookRoute(server, req, res, pathname, method) {
           try {
             const rules = setEndpointRules(epId, body || {}, queue.dataDir);
             return server.json(res, 200, ok(rules));
+          } catch (err) {
+            return server.json(res, 400, fail("VALIDATION_ERROR", err.message));
+          }
+        });
+      }
+    }
+
+    // Blocked contacts routes: /webhooks/routes/blocked
+    if (subPath === "/blocked" || subPath === "/blocked/") {
+      if (method === "GET") {
+        try {
+          const result = listBlockedContacts(queue.dataDir);
+          return server.json(res, 200, ok(result));
+        } catch (err) {
+          return server.json(res, 500, fail("ROUTING_ERROR", err.message));
+        }
+      }
+      if (method === "POST") {
+        return server.withBody(req, res, async (body) => {
+          try {
+            const contact = body?.contact;
+            const contacts = body?.contacts;
+            if (!contact && (!Array.isArray(contacts) || contacts.length === 0)) {
+              return server.json(res, 400, fail("BAD_REQUEST", "`contact` or `contacts` is required."));
+            }
+            let result;
+            if (Array.isArray(contacts)) {
+              for (const c of contacts) {
+                result = addBlockedContact(c, queue.dataDir);
+              }
+            } else {
+              result = addBlockedContact(contact, queue.dataDir);
+            }
+            return server.json(res, 200, ok(result));
+          } catch (err) {
+            return server.json(res, 400, fail("VALIDATION_ERROR", err.message));
+          }
+        });
+      }
+    }
+
+    if (subPath.startsWith("/blocked/")) {
+      const contactToUnblock = decodeURIComponent(subPath.slice("/blocked/".length)).trim();
+      if (!contactToUnblock) {
+        return server.json(res, 400, fail("BAD_REQUEST", "Contact is required."));
+      }
+      if (method === "DELETE") {
+        try {
+          const result = removeBlockedContact(contactToUnblock, queue.dataDir);
+          return server.json(res, 200, ok(result));
+        } catch (err) {
+          return server.json(res, 400, fail("VALIDATION_ERROR", err.message));
+        }
+      }
+    }
+
+    // Toggle block-bots: /webhooks/routes/block-bots
+    if (subPath === "/block-bots" || subPath === "/block-bots/") {
+      if (method === "GET") {
+        try {
+          const result = listBlockedContacts(queue.dataDir);
+          return server.json(res, 200, ok({ blockBots: result.blockBots }));
+        } catch (err) {
+          return server.json(res, 500, fail("ROUTING_ERROR", err.message));
+        }
+      }
+      if (method === "POST") {
+        return server.withBody(req, res, async (body) => {
+          try {
+            const enabled = body?.enabled !== undefined ? Boolean(body.enabled) : true;
+            const result = setBlockBots(enabled, queue.dataDir);
+            return server.json(res, 200, ok(result));
           } catch (err) {
             return server.json(res, 400, fail("VALIDATION_ERROR", err.message));
           }

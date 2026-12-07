@@ -73,6 +73,10 @@ class WhatsAppClient extends EventEmitter {
     client.on("message", (msg) => {
       this.emit("message", msg);
     });
+
+    client.on("message_create", (msg) => {
+      this.emit("message_create", msg);
+    });
   }
 
   handleDisconnect(reason) {

@@ -126,6 +126,47 @@ test("service broadcasts state and qr to subscribers", () => {
   service.stop();
 });
 
+test("service broadcasts incoming and outgoing messages with chatId and fromMe", () => {
+  const { setClientFactory } = require("../../src/whatsapp/client");
+  setClientFactory(() => makeMockClient());
+  const service = new WhatsAppService({});
+  const messages = [];
+  service.subscribe((e) => {
+    if (e.event === "message") messages.push(e);
+  });
+
+  const client = service.controller.client;
+  client.emit("message_create", {
+    id: { _serialized: "out_1", remote: "923266900001@c.us", fromMe: true },
+    fromMe: true,
+    from: "me",
+    to: "923266900001@c.us",
+    body: "outgoing message",
+    timestamp: 1700000001,
+  });
+
+  client.emit("message_create", {
+    id: { _serialized: "in_1", remote: "923266900001@c.us", fromMe: false },
+    fromMe: false,
+    from: "923266900001@c.us",
+    to: "me",
+    body: "incoming message",
+    timestamp: 1700000002,
+  });
+
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].fromMe, true);
+  assert.equal(messages[0].from, "me");
+  assert.equal(messages[0].chatId, "923266900001@c.us");
+  assert.equal(messages[0].body, "outgoing message");
+
+  assert.equal(messages[1].fromMe, false);
+  assert.equal(messages[1].from, "923266900001@c.us");
+  assert.equal(messages[1].chatId, "923266900001@c.us");
+  assert.equal(messages[1].body, "incoming message");
+  service.stop();
+});
+
 test("service detects detached-frame errors and triggers recovery", async () => {
   const { setClientFactory } = require("../../src/whatsapp/client");
   setClientFactory(() => makeMockClient());
@@ -164,4 +205,66 @@ test("store daemon file roundtrip", () => {
     } catch (_) {}
     paths.daemonFile = orig;
   }
+});
+
+test("daemon immediately delivers current state and cached QR to /login SSE subscribers", async (t) => {
+  const { setClientFactory } = require("../../src/whatsapp/client");
+  const mock = makeMockClient();
+  setClientFactory(() => mock);
+
+  const service = new WhatsAppService({});
+  service.state = STATE.LINKING;
+  service.latestQr = "test-qr-12345";
+
+  const server = new DaemonServer({ service });
+  const port = await server.start();
+  t.after(async () => {
+    server.stop();
+    service.stop();
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  const token = server.token;
+
+  // Verify /status contains the QR
+  const statusRes = await fetch(base + "/status", {
+    headers: { [TOKEN_HEADER]: token },
+  }).then((r) => r.json());
+  assert.equal(statusRes.ok, true);
+  assert.equal(statusRes.state, STATE.LINKING);
+  assert.equal(statusRes.qr, "test-qr-12345");
+
+  // Verify /login SSE immediately sends state and qr
+  const events = [];
+  const { get } = require("http");
+  await new Promise((resolve) => {
+    const req = get(
+      base + "/login",
+      { headers: { [TOKEN_HEADER]: token } },
+      (res) => {
+        let buf = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          buf += chunk;
+          const lines = buf.split("\n\n");
+          buf = lines.pop();
+          for (const line of lines) {
+            const dataLine = line.split("\n").find((l) => l.startsWith("data:"));
+            if (dataLine) {
+              try {
+                events.push(JSON.parse(dataLine.slice(6)));
+              } catch (_) {}
+            }
+          }
+          if (events.some((e) => e.event === "qr")) {
+            req.destroy();
+            resolve();
+          }
+        });
+      }
+    );
+  });
+
+  assert.ok(events.some((e) => e.event === "state" && e.state === STATE.LINKING));
+  assert.ok(events.some((e) => e.event === "qr" && e.qr === "test-qr-12345"));
 });

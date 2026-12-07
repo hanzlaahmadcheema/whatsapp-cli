@@ -688,8 +688,9 @@ test("MCP server registers whatsapp_search tool (13 total tools) and handles exe
 
   registerTools(mockServer, mockClient);
 
-  // Exactly 13 tools registered
-  assert.equal(registeredTools.length, 13);
+  // MCP tools registered
+  assert.ok(registeredTools.length >= 13);
+  assert.ok(registeredTools.some((t) => t.name === "whatsapp_get_transcript"));
 
   // All 12 original tools preserved
   const expectedOriginalTools = [

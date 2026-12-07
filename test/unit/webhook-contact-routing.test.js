@@ -994,3 +994,243 @@ test("16. REST API supports managing routing rules, fallback, and endpoint rules
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+// -------------------------------------------------------------
+// Test 17: Meta AI and WhatsApp Bot (@bot) Protection
+// -------------------------------------------------------------
+test("17. Meta AI and WhatsApp bot senders (@bot) are automatically blocked from triggering webhooks", async () => {
+  const tempDir = createTempDir();
+  try {
+    const queue = new DeliveryQueue({ dataDir: tempDir });
+    await queue.init();
+
+    const bridge = new WebhookBridge({
+      queue,
+      dataDir: tempDir,
+      account: { number: "15551234567" },
+    });
+    bridge.start();
+
+    // Register active webhook endpoint subscribed to all events
+    const ep = createEndpoint(
+      { url: "https://mock.example.com/bot-test", events: ["*"] },
+      tempDir
+    );
+
+    // 1. Message from Meta AI with JID 1807055946647697@bot
+    bridge.ingestMessage({
+      id: "msg_meta_ai_1",
+      from: "1807055946647697@bot",
+      sender: "1807055946647697@bot",
+      senderName: "Meta AI",
+      chatName: "Meta AI",
+      body: "Hello! I am Meta AI, how can I help you today?",
+      fromMe: false,
+      timestamp: 1700000010,
+    });
+
+    // 2. Message from Muse / Meta AI bot contact
+    bridge.ingestMessage({
+      id: "msg_muse_bot_2",
+      from: "1807055946647697@bot",
+      sender: "1807055946647697@bot",
+      senderName: "Muse",
+      chatName: "Muse",
+      body: "Here is your generated image.",
+      fromMe: false,
+      timestamp: 1700000020,
+    });
+
+    // 3. Normal personal message from human contact
+    bridge.ingestMessage({
+      id: "msg_human_3",
+      from: "15557778888@c.us",
+      sender: "15557778888@c.us",
+      senderName: "Human Friend",
+      body: "Hey there!",
+      fromMe: false,
+      timestamp: 1700000030,
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    const deliveries = queue.listDeliveries();
+    // Only the human message should have created a delivery!
+    assert.equal(deliveries.total, 1);
+    assert.equal(deliveries.deliveries[0].payload.data.messageId, "msg_human_3");
+
+    // Both Meta AI and Muse messages must be checkpointed as processed
+    assert.equal(bridge.checkpointStore.isMessageProcessed("msg_meta_ai_1"), true);
+    assert.equal(bridge.checkpointStore.isMessageProcessed("msg_muse_bot_2"), true);
+
+    await queue.shutdown();
+    bridge.stop();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+// -------------------------------------------------------------
+// Test 18: Explicitly Blocked Contacts
+// -------------------------------------------------------------
+test("18. Explicitly blocked contacts (JID, phone digits, names) prevent webhook dispatch", async () => {
+  const tempDir = createTempDir();
+  try {
+    const queue = new DeliveryQueue({ dataDir: tempDir });
+    await queue.init();
+
+    const bridge = new WebhookBridge({
+      queue,
+      dataDir: tempDir,
+      account: { number: "15551234567" },
+    });
+    bridge.start();
+
+    // Register endpoint
+    const ep = createEndpoint(
+      { url: "https://mock.example.com/blocked-test", events: ["*"] },
+      tempDir
+    );
+
+    // Block specific contact by phone digits
+    bridge.router.addBlockedContact("923001234567", tempDir);
+    // Block contact by name
+    bridge.router.addBlockedContact("Spam Bot", tempDir);
+
+    // 1. Message from blocked phone number
+    bridge.ingestMessage({
+      id: "msg_blocked_phone_1",
+      from: "923001234567@c.us",
+      body: "Spam message from blocked phone",
+      fromMe: false,
+      timestamp: 1700000100,
+    });
+
+    // 2. Message from contact with blocked name
+    bridge.ingestMessage({
+      id: "msg_blocked_name_2",
+      from: "15558889999@c.us",
+      senderName: "Spam Bot",
+      body: "Buy now discount",
+      fromMe: false,
+      timestamp: 1700000110,
+    });
+
+    // 3. Allowed message from normal contact
+    bridge.ingestMessage({
+      id: "msg_allowed_3",
+      from: "15554445555@c.us",
+      body: "Important client inquiry",
+      fromMe: false,
+      timestamp: 1700000120,
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    const deliveries = queue.listDeliveries();
+    assert.equal(deliveries.total, 1);
+    assert.equal(deliveries.deliveries[0].payload.data.messageId, "msg_allowed_3");
+
+    // Unblock 923001234567
+    bridge.router.removeBlockedContact("923001234567", tempDir);
+
+    // Message from previously blocked number now succeeds
+    bridge.ingestMessage({
+      id: "msg_unblocked_4",
+      from: "923001234567@c.us",
+      body: "I am now unblocked",
+      fromMe: false,
+      timestamp: 1700000130,
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    const deliveriesAfter = queue.listDeliveries();
+    assert.equal(deliveriesAfter.total, 2);
+
+    await queue.shutdown();
+    bridge.stop();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+// -------------------------------------------------------------
+// Test 19: REST API for Blocked Contacts & Bot Protection
+// -------------------------------------------------------------
+test("19. REST API supports managing blocked contacts and toggling blockBots", async () => {
+  const tempDir = createTempDir();
+  const token = "auth_token_blocked_api";
+  const dummyService = { state: "ready", subscribe: () => () => {} };
+
+  const server = new DaemonServer({
+    service: dummyService,
+    token,
+    webhookDataDir: tempDir,
+  });
+  const port = await server.start();
+  const authHeader = { authorization: `Bearer ${token}` };
+
+  try {
+    // 1. GET /webhooks/routes/blocked initial state
+    const initRes = await makeRequest(port, "GET", "/webhooks/routes/blocked", null, authHeader);
+    assert.equal(initRes.status, 200);
+    assert.equal(initRes.body.ok, true);
+    assert.deepEqual(initRes.body.blockedContacts, []);
+    assert.equal(initRes.body.blockBots, true);
+
+    // 2. POST /webhooks/routes/blocked adds a contact
+    const addRes = await makeRequest(
+      port,
+      "POST",
+      "/webhooks/routes/blocked",
+      { contact: "1807055946647697@bot" },
+      authHeader
+    );
+    assert.equal(addRes.status, 200);
+    assert.equal(addRes.body.ok, true);
+    assert.ok(addRes.body.blockedContacts.includes("1807055946647697@bot"));
+
+    // 3. POST /webhooks/routes/blocked adds multiple contacts
+    const addMulti = await makeRequest(
+      port,
+      "POST",
+      "/webhooks/routes/blocked",
+      { contacts: ["Meta AI", "Muse"] },
+      authHeader
+    );
+    assert.equal(addMulti.status, 200);
+    assert.ok(addMulti.body.blockedContacts.includes("Meta AI"));
+    assert.ok(addMulti.body.blockedContacts.includes("Muse"));
+
+    // 4. DELETE /webhooks/routes/blocked/:contact removes a contact
+    const delRes = await makeRequest(
+      port,
+      "DELETE",
+      "/webhooks/routes/blocked/Meta%20AI",
+      null,
+      authHeader
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.body.blockedContacts.includes("Meta AI"), false);
+    assert.ok(delRes.body.blockedContacts.includes("Muse"));
+
+    // 5. POST /webhooks/routes/block-bots toggles bot blocking
+    const toggleRes = await makeRequest(
+      port,
+      "POST",
+      "/webhooks/routes/block-bots",
+      { enabled: false },
+      authHeader
+    );
+    assert.equal(toggleRes.status, 200);
+    assert.equal(toggleRes.body.blockBots, false);
+
+    // 6. GET /webhooks/routes/block-bots confirms disabled status
+    const getBotRes = await makeRequest(port, "GET", "/webhooks/routes/block-bots", null, authHeader);
+    assert.equal(getBotRes.status, 200);
+    assert.equal(getBotRes.body.blockBots, false);
+  } finally {
+    await server.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

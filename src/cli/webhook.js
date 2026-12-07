@@ -89,6 +89,14 @@ async function cmdWebhook(argv) {
     case "clean":
     case "prune":
       return webhookClean(flags);
+    case "block":
+      return webhookBlock(restPositional, flags);
+    case "unblock":
+      return webhookUnblock(restPositional[0], flags);
+    case "blocked":
+      return webhookBlocked(flags);
+    case "block-bots":
+      return webhookBlockBots(restPositional[0], flags);
     case "route":
     case "routes":
       return webhookRoute(restPositional, flags);
@@ -545,6 +553,16 @@ async function webhookRoute(positional, flags) {
     console.log(pair("Fallback Endpoint", fallback.endpointId ? pc.cyan(fallback.endpointId) : pc.dim("None configured")));
     console.log(pair("Status", fallback.enabled ? pc.green("enabled") : pc.dim("disabled")));
     console.log("");
+
+    // 4. Blocked Contacts & Bot Protection
+    const blockedContacts = res.blockedContacts || [];
+    console.log(section("Blocked Contacts & Bot Protection"));
+    console.log(pair("Bot Auto-Block (@bot, Meta AI)", res.blockBots !== false ? pc.green("enabled") : pc.red("disabled")));
+    if (blockedContacts.length === 0) {
+      console.log(pc.dim("  No additional contacts explicitly blocked.\n"));
+    } else {
+      console.log(`  Blocked: ${pc.red(blockedContacts.join(", "))}\n`);
+    }
     return;
   }
 
@@ -684,9 +702,127 @@ async function webhookRoute(positional, flags) {
     return;
   }
 
+  if (action === "block") {
+    return webhookBlock(rest, flags);
+  }
+
+  if (action === "unblock") {
+    return webhookUnblock(rest[0], flags);
+  }
+
+  if (action === "blocked") {
+    return webhookBlocked(flags);
+  }
+
+  if (action === "block-bots") {
+    return webhookBlockBots(rest[0], flags);
+  }
+
   console.error(`${EMOJI.fail} ${pc.red(`Unknown route action: "${action}"`)}`);
-  console.error(`Supported actions: list, add, update, delete, fallback, endpoint`);
+  console.error(`Supported actions: list, add, update, delete, fallback, endpoint, block, unblock, blocked, block-bots`);
   process.exit(1);
+}
+
+async function webhookBlock(positional, flags) {
+  const contact = positional[0] || flags.contact;
+  if (!contact) {
+    console.error(`${EMOJI.fail} ${pc.red("Contact identifier, name, or pattern is required.")}`);
+    console.error(`Usage: ${pc.cyan("wa webhook block <contact>")} (e.g. "1807055946647697@bot", "Meta AI", "Muse", or "923001234567")`);
+    process.exit(1);
+  }
+
+  const { base, token } = await getClient();
+  const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/routes/blocked`, { contact });
+
+  if (!res.ok) {
+    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to block contact")}`);
+    process.exit(1);
+  }
+
+  console.log(`\n${EMOJI.ok} ${pc.green(`Blocked contact from triggering webhooks:`)} ${pc.bold(pc.red(contact))}\n`);
+  if (res.blockedContacts && res.blockedContacts.length > 0) {
+    console.log(pair("All Blocked Contacts", res.blockedContacts.join(", ")));
+  }
+  console.log(pair("Bot Auto-Block (@bot, Meta AI)", res.blockBots !== false ? pc.green("enabled") : pc.red("disabled")));
+  console.log("");
+}
+
+async function webhookUnblock(contactArg, flags) {
+  const contact = contactArg || flags.contact;
+  if (!contact) {
+    console.error(`${EMOJI.fail} ${pc.red("Contact identifier to unblock is required.")}`);
+    console.error(`Usage: ${pc.cyan("wa webhook unblock <contact>")}`);
+    process.exit(1);
+  }
+
+  const { base, token } = await getClient();
+  const res = await request(
+    base,
+    token,
+    "DELETE",
+    `${ROUTES.WEBHOOKS}/routes/blocked/${encodeURIComponent(contact)}`
+  );
+
+  if (!res.ok) {
+    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to unblock contact")}`);
+    process.exit(1);
+  }
+
+  console.log(`\n${EMOJI.ok} ${pc.green(`Unblocked contact:`)} ${pc.bold(contact)}\n`);
+  if (res.blockedContacts && res.blockedContacts.length > 0) {
+    console.log(pair("Remaining Blocked Contacts", res.blockedContacts.join(", ")));
+  } else {
+    console.log(pc.dim("No remaining blocked contacts."));
+  }
+  console.log("");
+}
+
+async function webhookBlocked(flags) {
+  const { base, token } = await getClient();
+  const res = await request(base, token, "GET", `${ROUTES.WEBHOOKS}/routes/blocked`);
+
+  if (!res.ok) {
+    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to retrieve blocked contacts")}`);
+    process.exit(1);
+  }
+
+  const blocked = res.blockedContacts || [];
+  console.log(`\n${header("Webhook Blocked Contacts & Bot Protection")}\n`);
+  console.log(pair("Bot Auto-Block (@bot, Meta AI)", res.blockBots !== false ? pc.green("enabled") : pc.red("disabled")));
+
+  if (blocked.length === 0) {
+    console.log(`\n${pc.dim("No specific contacts blocked.")} Use ${pc.cyan("wa webhook block <contact>")} to block one.\n`);
+    return;
+  }
+
+  console.log(`\n${pc.bold("Blocked Senders / Contacts:")} (${blocked.length})\n`);
+  for (const c of blocked) {
+    console.log(`  ${pc.red("✖")} ${pc.bold(c)}`);
+  }
+  console.log("");
+}
+
+async function webhookBlockBots(arg, flags) {
+  let enabled = true;
+  if (flags.disable || arg === "disable" || arg === "off" || arg === "false") {
+    enabled = false;
+  }
+
+  const { base, token } = await getClient();
+  const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/routes/block-bots`, { enabled });
+
+  if (!res.ok) {
+    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to update bot auto-blocking")}`);
+    process.exit(1);
+  }
+
+  console.log(`\n${EMOJI.ok} ${pc.green("Bot auto-blocking updated:")} ${enabled ? pc.green("ENABLED") : pc.red("DISABLED")}\n`);
+  if (enabled) {
+    console.log(pc.dim("Messages from WhatsApp bots (ending in @bot, e.g. Meta AI / Muse) will NOT trigger webhooks."));
+  } else {
+    console.log(pc.yellow("Warning: Messages from WhatsApp bots (@bot) are now eligible to trigger webhooks."));
+  }
+  console.log("");
 }
 
 function webhookHelp() {
@@ -706,6 +842,10 @@ ${pc.bold("Commands:")}
   ${pc.cyan("retry")} <deliveryId>    Manually retry a failed or dead-letter delivery
   ${pc.cyan("stats")}                 View queue throughput and health statistics
   ${pc.cyan("clean")}                 Prune old delivery history records
+  ${pc.cyan("block")} <contact>       Block a contact/bot from triggering webhooks (e.g. Meta AI)
+  ${pc.cyan("unblock")} <contact>     Unblock a contact from webhooks
+  ${pc.cyan("blocked")}               List all blocked contacts and bot auto-blocking status
+  ${pc.cyan("block-bots")} [options]  Toggle automatic bot blocking (@bot, Meta AI, Muse)
   ${pc.cyan("route")} <action>        Manage contact-based webhook routing rules
 
 ${pc.bold("Route Actions:")}
@@ -715,6 +855,10 @@ ${pc.bold("Route Actions:")}
   wa webhook route delete <id>               Delete a routing rule
   wa webhook route fallback <epId>           Configure default fallback endpoint
   wa webhook route endpoint <epId>           Configure per-endpoint allowlist & exclusion rules
+  wa webhook route block <contact>           Block a contact or bot from triggering webhooks
+  wa webhook route unblock <contact>         Unblock a contact
+  wa webhook route blocked                   List all blocked contacts and bot protection status
+  wa webhook route block-bots [opts]         Toggle bot auto-blocking (@bot, Meta AI)
 
 ${pc.bold("Options:")}
   --profile <profile> Signing profile: "generic" (default) or "openbot"

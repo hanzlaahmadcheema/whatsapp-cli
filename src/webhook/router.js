@@ -70,7 +70,27 @@ function normalizeContact(input) {
     };
   }
 
-  // 4. Contact JID (@c.us or @s.whatsapp.net)
+  // 4. WhatsApp Bot JID (@bot) or bot wildcard pattern
+  if (lower.endsWith("@bot")) {
+    const userPart = lower.split("@")[0];
+    const digits = stripDigits(userPart);
+    return {
+      raw,
+      canonicalJid: lower,
+      phone: digits || null,
+      type: "bot",
+    };
+  }
+  if (lower === "@bot" || lower === "*@bot") {
+    return {
+      raw,
+      canonicalJid: "@bot",
+      phone: null,
+      type: "bot_wildcard",
+    };
+  }
+
+  // 5. Contact JID (@c.us or @s.whatsapp.net)
   if (lower.endsWith("@c.us") || lower.endsWith("@s.whatsapp.net")) {
     const userPart = lower.split("@")[0];
     const digits = stripDigits(userPart);
@@ -83,7 +103,7 @@ function normalizeContact(input) {
     };
   }
 
-  // 5. Phone number format (digits, with or without leading '+', hyphens, spaces, parentheses)
+  // 6. Phone number format (digits, with or without leading '+', hyphens, spaces, parentheses)
   const digits = stripDigits(raw);
   if (digits && isValidPhoneNumber(digits)) {
     return {
@@ -94,7 +114,7 @@ function normalizeContact(input) {
     };
   }
 
-  // 6. Non-standard identifier or raw token
+  // 7. Non-standard identifier or raw token
   return {
     raw,
     canonicalJid: lower,
@@ -104,17 +124,17 @@ function normalizeContact(input) {
 }
 
 /**
- * Extracts all candidate sender identifiers from an incoming message payload.
- * Collects normalized JIDs, phone digits, and lowercased tokens.
+ * Extracts all candidate sender identifiers from an incoming message payload or summary.
+ * Collects normalized JIDs, phone digits, domain flags, and contact/sender names.
  *
- * @param {object} payload - Canonical webhook event payload
+ * @param {object} payload - Canonical webhook event payload or message summary
  * @returns {Set<string>} Set of candidate match strings
  */
 function extractSenderIdentifiers(payload) {
   const identifiers = new Set();
   if (!payload || typeof payload !== "object") return identifiers;
 
-  const data = payload.data || {};
+  const data = payload.data || payload;
   const candidates = [
     data.from,
     data.author,
@@ -127,13 +147,40 @@ function extractSenderIdentifiers(payload) {
     const norm = normalizeContact(item);
     if (!norm) continue;
 
-    if (norm.canonicalJid) identifiers.add(norm.canonicalJid.toLowerCase());
+    if (norm.canonicalJid) {
+      const cJid = norm.canonicalJid.toLowerCase();
+      identifiers.add(cJid);
+      if (cJid.endsWith("@bot")) {
+        identifiers.add("@bot");
+      }
+    }
     if (norm.phone) identifiers.add(norm.phone);
-    if (norm.raw) identifiers.add(norm.raw.toLowerCase().trim());
+    if (norm.raw) {
+      const rawLower = norm.raw.toLowerCase().trim();
+      identifiers.add(rawLower);
+      if (rawLower.endsWith("@bot")) {
+        identifiers.add("@bot");
+      }
+    }
 
     // Also strip non-digits if phone digits present
     const digits = stripDigits(norm.raw);
     if (digits) identifiers.add(digits);
+  }
+
+  // Also include sender / contact names for name-based rules and blocking
+  const nameCandidates = [
+    data.senderName,
+    data.chatName,
+    data.pushname,
+    data.name,
+    data.verifiedName,
+  ];
+
+  for (const name of nameCandidates) {
+    if (typeof name === "string" && name.trim()) {
+      identifiers.add(name.trim().toLowerCase());
+    }
   }
 
   return identifiers;
@@ -141,6 +188,7 @@ function extractSenderIdentifiers(payload) {
 
 /**
  * Checks whether a rule's target contact matches any candidate sender identifier.
+ * Supports exact JIDs, phone numbers, wildcard bot patterns (@bot), and contact names.
  *
  * @param {string} ruleContact - The contact specified in the routing rule
  * @param {Set<string>} candidateIdentifiers - Set of sender identifiers from message
@@ -151,7 +199,23 @@ function matchesContact(ruleContact, candidateIdentifiers) {
     return false;
   }
 
-  const norm = normalizeContact(ruleContact);
+  const trimmedRule = String(ruleContact).trim();
+  const lowerRule = trimmedRule.toLowerCase();
+
+  // Wildcard match for bots
+  if (lowerRule === "@bot" || lowerRule === "*@bot") {
+    if (candidateIdentifiers.has("@bot")) return true;
+    for (const id of candidateIdentifiers) {
+      if (id.endsWith("@bot")) return true;
+    }
+  }
+
+  // Exact name or token match (e.g. "Meta AI", "Muse")
+  if (candidateIdentifiers.has(lowerRule)) {
+    return true;
+  }
+
+  const norm = normalizeContact(trimmedRule);
   if (!norm) return false;
 
   if (norm.canonicalJid && candidateIdentifiers.has(norm.canonicalJid.toLowerCase())) {
@@ -183,6 +247,8 @@ function createEmptyRoutingConfig() {
     },
     rules: [],
     endpointRules: {},
+    blockedContacts: [],
+    blockBots: true,
     multiDestination: false,
   };
 }
@@ -235,6 +301,10 @@ function loadRoutingConfig(customDir) {
         parsed.endpointRules && typeof parsed.endpointRules === "object"
           ? parsed.endpointRules
           : {},
+      blockedContacts: Array.isArray(parsed.blockedContacts)
+        ? parsed.blockedContacts
+        : [],
+      blockBots: parsed.blockBots !== undefined ? Boolean(parsed.blockBots) : true,
       multiDestination: Boolean(parsed.multiDestination),
     };
   } catch (err) {
@@ -337,6 +407,44 @@ function getEndpointAllowlist(endpoint, config) {
 }
 
 /**
+ * Checks whether an incoming message or webhook event payload originates from a blocked contact or bot.
+ *
+ * @param {object} messageOrPayload - Raw message summary or webhook event payload
+ * @param {string} [customDir] - Custom storage directory
+ * @param {object} [options] - Injected options or routingConfig
+ * @returns {boolean} True if sender is blocked
+ */
+function isSenderBlocked(messageOrPayload, customDir, options = {}) {
+  if (!messageOrPayload) return false;
+  const config = options.routingConfig || loadRoutingConfig(customDir);
+  const candidateIdentifiers = extractSenderIdentifiers(messageOrPayload);
+  if (candidateIdentifiers.size === 0) return false;
+
+  // 1. Automatic bot blocking (default true)
+  if (config.blockBots !== false) {
+    for (const id of candidateIdentifiers) {
+      if (id.endsWith("@bot") || id === "@bot") {
+        return true;
+      }
+      if (id === "meta ai" || id === "muse" || id.includes("meta ai")) {
+        return true;
+      }
+    }
+  }
+
+  // 2. Explicitly blocked contacts / patterns / names
+  if (Array.isArray(config.blockedContacts) && config.blockedContacts.length > 0) {
+    for (const blocked of config.blockedContacts) {
+      if (matchesContact(blocked, candidateIdentifiers)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
  * Resolves destination endpoints for a webhook event payload based on the 5-step precedence policy:
  *
  * 1. Explicit contact-to-endpoint mapping.
@@ -359,6 +467,11 @@ function resolveDestinations(payload, availableEndpoints, customDir, options = {
   }
 
   const config = options.routingConfig || loadRoutingConfig(customDir);
+
+  // Precedence 0: Blocked contacts & bots strictly receive NO delivery to any endpoint
+  if (isSenderBlocked(payload, customDir, { routingConfig: config })) {
+    return [];
+  }
 
   // Check if routing is configured
   const hasExplicitRules =
@@ -747,6 +860,99 @@ function getEndpointRules(endpointId, customDir) {
 }
 
 /**
+ * Adds a contact, phone number, JID, pattern, or name to the global webhook blocklist.
+ *
+ * @param {string} contact - Contact identifier or name to block
+ * @param {string} [customDir]
+ * @returns {object} { blockedContacts, blockBots }
+ */
+function addBlockedContact(contact, customDir) {
+  if (!contact || typeof contact !== "string" || !contact.trim()) {
+    throw new Error("Contact to block must be a non-empty string.");
+  }
+  const trimmed = contact.trim();
+  const config = loadRoutingConfig(customDir);
+  if (!Array.isArray(config.blockedContacts)) {
+    config.blockedContacts = [];
+  }
+
+  const exists = config.blockedContacts.some(
+    (c) => c.toLowerCase() === trimmed.toLowerCase()
+  );
+  if (!exists) {
+    config.blockedContacts.push(trimmed);
+    saveRoutingConfig(config, customDir);
+  }
+
+  return {
+    blockedContacts: config.blockedContacts,
+    blockBots: config.blockBots !== false,
+  };
+}
+
+/**
+ * Removes a contact from the global webhook blocklist.
+ *
+ * @param {string} contact - Contact identifier or name to unblock
+ * @param {string} [customDir]
+ * @returns {object} { blockedContacts, blockBots }
+ */
+function removeBlockedContact(contact, customDir) {
+  if (!contact || typeof contact !== "string" || !contact.trim()) {
+    throw new Error("Contact to unblock must be a non-empty string.");
+  }
+  const trimmed = contact.trim().toLowerCase();
+  const config = loadRoutingConfig(customDir);
+  if (!Array.isArray(config.blockedContacts) || config.blockedContacts.length === 0) {
+    return {
+      blockedContacts: [],
+      blockBots: config.blockBots !== false,
+    };
+  }
+
+  config.blockedContacts = config.blockedContacts.filter(
+    (c) => c.toLowerCase() !== trimmed
+  );
+  saveRoutingConfig(config, customDir);
+
+  return {
+    blockedContacts: config.blockedContacts,
+    blockBots: config.blockBots !== false,
+  };
+}
+
+/**
+ * Lists all currently blocked contacts and bot-blocking status.
+ *
+ * @param {string} [customDir]
+ * @returns {object} { blockedContacts, blockBots }
+ */
+function listBlockedContacts(customDir) {
+  const config = loadRoutingConfig(customDir);
+  return {
+    blockedContacts: Array.isArray(config.blockedContacts) ? config.blockedContacts : [],
+    blockBots: config.blockBots !== false,
+  };
+}
+
+/**
+ * Toggles automatic bot blocking (@bot, Meta AI, Muse).
+ *
+ * @param {boolean} enabled
+ * @param {string} [customDir]
+ * @returns {object} { blockedContacts, blockBots }
+ */
+function setBlockBots(enabled, customDir) {
+  const config = loadRoutingConfig(customDir);
+  config.blockBots = Boolean(enabled);
+  saveRoutingConfig(config, customDir);
+  return {
+    blockedContacts: Array.isArray(config.blockedContacts) ? config.blockedContacts : [],
+    blockBots: config.blockBots,
+  };
+}
+
+/**
  * Clears all routing configuration (rules, endpointRules, fallback).
  */
 function clearRoutingConfig(customDir) {
@@ -762,6 +968,26 @@ class WebhookRouter {
   constructor(options = {}) {
     this.dataDir = options.dataDir || null;
     this.store = options.store || null;
+  }
+
+  isSenderBlocked(messageOrPayload, customDir = null, options = {}) {
+    return isSenderBlocked(messageOrPayload, customDir || this.dataDir, options);
+  }
+
+  addBlockedContact(contact, customDir = null) {
+    return addBlockedContact(contact, customDir || this.dataDir);
+  }
+
+  removeBlockedContact(contact, customDir = null) {
+    return removeBlockedContact(contact, customDir || this.dataDir);
+  }
+
+  listBlockedContacts(customDir = null) {
+    return listBlockedContacts(customDir || this.dataDir);
+  }
+
+  setBlockBots(enabled, customDir = null) {
+    return setBlockBots(enabled, customDir || this.dataDir);
   }
 
   resolveDestinations(payload, availableEndpoints, customDir = null, options = {}) {
@@ -824,6 +1050,7 @@ module.exports = {
   normalizeContact,
   extractSenderIdentifiers,
   matchesContact,
+  isSenderBlocked,
   createEmptyRoutingConfig,
   getRoutesFilePath,
   loadRoutingConfig,
@@ -839,6 +1066,10 @@ module.exports = {
   getFallback,
   setEndpointRules,
   getEndpointRules,
+  addBlockedContact,
+  removeBlockedContact,
+  listBlockedContacts,
+  setBlockBots,
   clearRoutingConfig,
   WebhookRouter,
 };

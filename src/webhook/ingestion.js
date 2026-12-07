@@ -6,6 +6,7 @@ const defaultStore = require("./store");
 const { CheckpointStore } = require("./checkpoint-store");
 const { MessageRecoveryCoordinator } = require("./recovery");
 const { WebhookRouter } = require("./router");
+const { isAudioMessage } = require("../transcription/detector");
 
 /**
  * Converts numeric WhatsApp message ACK into standard human-readable name.
@@ -268,7 +269,7 @@ function isAccountMentioned(mentions, accountInfo) {
  * @param {object} [accountInfo] - Authenticated account info
  * @returns {boolean} True if message qualifies for delivery
  */
-function isIncomingMessageEligible(summary, accountInfo) {
+function isIncomingMessageEligible(summary, accountInfo, options = {}) {
   if (!summary || typeof summary !== "object") return false;
 
   // 1. Never dispatch outgoing messages
@@ -282,7 +283,14 @@ function isIncomingMessageEligible(summary, accountInfo) {
   // 2. Never dispatch WhatsApp Channels, channel posts, channel reactions, or broadcasts
   if (isChannelOrBroadcast(summary)) return false;
 
-  // 3. Determine if group message
+  // 3. Never dispatch messages from blocked contacts, Meta AI, or bots
+  const { isSenderBlocked } = require("./router");
+  const dataDir = options?.dataDir || undefined;
+  if (isSenderBlocked(summary, dataDir, options)) {
+    return false;
+  }
+
+  // 4. Determine if group message
   const remoteId = summary.chatId || summary.from || (typeof summary.id === "object" ? summary.id?.remote : null);
   const isGroup = Boolean(
     summary.isGroup ||
@@ -290,7 +298,7 @@ function isIncomingMessageEligible(summary, accountInfo) {
     (summary.author && !isFromMe)
   );
 
-  // 4. Group Chat filtering: Must explicitly mention the bot account
+  // 5. Group Chat filtering: Must explicitly mention the bot account
   if (isGroup) {
     const rawMentions =
       summary.mentionedJidList ||
@@ -309,7 +317,7 @@ function isIncomingMessageEligible(summary, accountInfo) {
     return isAccountMentioned(mentions, accountInfo);
   }
 
-  // 5. Personal Chat (1:1): Allow all incoming message types
+  // 6. Personal Chat (1:1): Allow all incoming message types
   return true;
 }
 
@@ -320,9 +328,10 @@ function isIncomingMessageEligible(summary, accountInfo) {
  * @param {string} eventType - The webhook event type
  * @param {object} payload - The event payload
  * @param {object} [accountInfo] - Authenticated account info
+ * @param {object} [options] - Optional context options
  * @returns {boolean} True if event is eligible to be enqueued
  */
-function isEventEligible(eventType, payload, accountInfo) {
+function isEventEligible(eventType, payload, accountInfo, options = {}) {
   // 1. Manual test/ping events are explicitly preserved
   if (eventType === "webhook.test") {
     return true;
@@ -333,11 +342,15 @@ function isEventEligible(eventType, payload, accountInfo) {
     return false;
   }
 
-  // 3. Message and media received events must pass message eligibility
-  if (eventType === "message.received" || eventType === "media.received") {
+  // 3. Message, media received, and transcribed events must pass message eligibility
+  if (
+    eventType === "message.received" ||
+    eventType === "media.received" ||
+    eventType === "message.transcribed"
+  ) {
     const data = payload?.data;
     if (!data) return false;
-    return isIncomingMessageEligible(data, accountInfo);
+    return isIncomingMessageEligible(data, accountInfo, options);
   }
 
   // 4. Default: reject unknown / unapproved event types
@@ -398,6 +411,7 @@ class WebhookBridge {
     this.dataDir = options.dataDir || undefined;
     this.store = options.store || defaultStore;
     this.account = options.account || null;
+    this.deferAudioToTranscription = Boolean(options.deferAudioToTranscription);
 
     // Deduplication cache
     this.seenEvents = new Map(); // key -> timestamp
@@ -430,6 +444,10 @@ class WebhookBridge {
     this._unsubService = null;
     this._clientListeners = [];
     this._started = false;
+  }
+
+  setDeferAudioToTranscription(enabled) {
+    this.deferAudioToTranscription = Boolean(enabled);
   }
 
   /**
@@ -683,10 +701,25 @@ class WebhookBridge {
       (typeof summary.id === "object" ? summary.id?.remote : null);
 
     // Centralized eligibility filter before queue insertion
-    if (!isIncomingMessageEligible(summary, accountInfo)) {
+    if (!isIncomingMessageEligible(summary, accountInfo, { dataDir: this.dataDir, ...options })) {
       if (this.checkpointStore) {
         this.checkpointStore.markMessageProcessed(messageId, timestamp);
         if (chatId && !summary.fromMe) {
+          this.checkpointStore.updateChatCheckpoint(chatId, {
+            lastMessageId: messageId,
+            lastTimestamp: timestamp,
+          });
+        }
+      }
+      return;
+    }
+
+    // Defer voice/audio messages to TranscriptionManager when enabled so only the
+    // transcribed version is dispatched to agents (no raw message.received / media.received).
+    if (this.deferAudioToTranscription && isAudioMessage(summary)) {
+      if (this.checkpointStore) {
+        this.checkpointStore.markMessageProcessed(messageId, timestamp);
+        if (chatId) {
           this.checkpointStore.updateChatCheckpoint(chatId, {
             lastMessageId: messageId,
             lastTimestamp: timestamp,
@@ -803,6 +836,105 @@ class WebhookBridge {
   }
 
   /**
+   * Ingests a completed voice/audio transcription result.
+   * Dispatches message.transcribed event to qualifying endpoints following routing policy.
+   */
+  ingestTranscript(transcriptRecord, options = {}) {
+    if (!transcriptRecord || typeof transcriptRecord !== "object") return;
+    const messageId = transcriptRecord.messageId;
+    if (!messageId) return;
+
+    const dedupKey = `message.transcribed:${messageId}`;
+    if (this.isDuplicate(dedupKey)) {
+      return;
+    }
+    this.markSeen(dedupKey);
+
+    const accountInfo = resolveAccountInfo(this, options);
+    const timestamp = transcriptRecord.timestamp || Math.floor(Date.now() / 1000);
+    const chatId = transcriptRecord.chatId;
+
+    const transcriptBody =
+      transcriptRecord.isMultilingual && transcriptRecord.formattedText
+        ? transcriptRecord.formattedText
+        : transcriptRecord.text || "";
+
+    const eventId = `evt_trc_${messageId}`;
+    const payload = createEventPayload({
+      event: "message.transcribed",
+      data: {
+        messageId,
+        chatId,
+        from: transcriptRecord.sender || chatId,
+        senderName: transcriptRecord.senderName || null,
+        timestamp,
+        isVoiceNote: Boolean(transcriptRecord.isVoiceNote),
+        mimetype: transcriptRecord.mimetype || null,
+        filename: transcriptRecord.filename || null,
+        duration: transcriptRecord.duration || null,
+        text: transcriptRecord.text || "",
+        formattedText: transcriptBody,
+        language: transcriptRecord.language || "en",
+        languages: transcriptRecord.languages || [transcriptRecord.language || "en"],
+        isMultilingual: Boolean(transcriptRecord.isMultilingual),
+        isUrdu: Boolean(transcriptRecord.isUrdu),
+        processingTime: transcriptRecord.processingTime || 0,
+        realTimeFactor: transcriptRecord.realTimeFactor || 0,
+        segments: transcriptRecord.segments || [],
+        model: transcriptRecord.model || "whisper-large-v3-turbo",
+        device: transcriptRecord.device || "cpu",
+      },
+      account: accountInfo,
+      eventId,
+      timestamp,
+    });
+
+    this.dispatchToSubscribers("message.transcribed", payload);
+
+    if ((this.deferAudioToTranscription || options.dispatchAsMessage) && transcriptBody) {
+      const msgPayload = createEventPayload({
+        event: "message.received",
+        data: {
+          messageId,
+          chatId,
+          chatName: transcriptRecord.chatName || null,
+          from: transcriptRecord.sender || chatId,
+          to: transcriptRecord.to || null,
+          author: transcriptRecord.author || null,
+          senderName: transcriptRecord.senderName || null,
+          body: transcriptBody,
+          timestamp,
+          isGroup: Boolean(transcriptRecord.isGroup),
+          fromMe: false,
+          hasMedia: false,
+          type: transcriptRecord.isVoiceNote ? "ptt" : "audio",
+          media: null,
+          hasQuotedMsg: Boolean(transcriptRecord.hasQuotedMsg || transcriptRecord.quotedMsg),
+          quotedMsg: transcriptRecord.quotedMsg || null,
+          mentionedJidList: Array.isArray(transcriptRecord.mentionedJidList)
+            ? transcriptRecord.mentionedJidList
+            : [],
+          isVoiceNote: Boolean(transcriptRecord.isVoiceNote),
+          transcript: {
+            text: transcriptRecord.text || "",
+            formattedText: transcriptBody,
+            language: transcriptRecord.language || "en",
+            languages: transcriptRecord.languages || [transcriptRecord.language || "en"],
+            isMultilingual: Boolean(transcriptRecord.isMultilingual),
+            isUrdu: Boolean(transcriptRecord.isUrdu),
+            duration: transcriptRecord.duration || null,
+          },
+        },
+        account: accountInfo,
+        eventId: `evt_rcv_${messageId}`,
+        timestamp,
+      });
+
+      this.dispatchToSubscribers("message.received", msgPayload);
+    }
+  }
+
+  /**
    * Ingests session state changes. Updates bridge state; excluded from webhook queue.
    */
   ingestState(state, previousState = null, details = null) {
@@ -840,7 +972,7 @@ class WebhookBridge {
     // Excluded events (session.state, message.ack, message.updated, message.sent, etc.)
     // are rejected even when an endpoint subscribes to "*"
     const accountInfo = resolveAccountInfo(this, { account: payload?.account });
-    if (!isEventEligible(eventType, payload, accountInfo)) {
+    if (!isEventEligible(eventType, payload, accountInfo, { dataDir: this.dataDir })) {
       return;
     }
 

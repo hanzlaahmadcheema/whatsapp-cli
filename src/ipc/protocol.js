@@ -20,6 +20,7 @@ const ROUTES = Object.freeze({
   MEDIA_CLEAN: "/media/clean",
   SEARCH: "/search",
   WEBHOOKS: "/webhooks",
+  TRANSCRIPTION: "/transcription",
   RECONNECT: "/reconnect",
   SUSPEND: "/suspend",
   RESUME: "/resume",

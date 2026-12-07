@@ -81,6 +81,14 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  process.on("unhandledRejection", (reason) => {
+    const msg = String((reason && reason.message) || reason);
+    if (/execution context was destroyed|detached frame|target closed|most likely because of a navigation/i.test(msg)) {
+      console.warn(`[daemon] Handled transient Puppeteer navigation error: ${msg}`);
+      return;
+    }
+    console.error("[daemon] Unhandled rejection:", reason);
+  });
 }
 
 function spawnDetached() {
