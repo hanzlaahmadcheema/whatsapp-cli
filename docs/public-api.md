@@ -54,8 +54,14 @@ port, auto-generated token.
 | Rate limit (req/min per IP+key) | — | `WA_RATE_LIMIT_PER_MIN` | `60` |
 | JSON body cap | — | `WA_BODY_LIMIT` | `1mb` (`512kb`, `1024`, `2gb` also work) |
 | CORS origins (comma-separated) | — | `WA_CORS_ORIGINS` | none (CORS denied) |
+| Send queue | `--queue` | `WA_QUEUE_ENABLED` | off (`0`) — `POST /send` stays synchronous |
+| Delay between queued sends | `--send-delay-ms` | `WA_SEND_DELAY_MS` | `2000` |
+| Extra random delay (0–jitter) | `--send-jitter-ms` | `WA_SEND_JITTER_MS` | `1000` |
+| Per-contact cooldown | `--per-contact-cooldown-ms` | `WA_PER_CONTACT_COOLDOWN_MS` | `30000` |
+| Daily send cap (0 = unlimited) | `--daily-cap` | `WA_DAILY_CAP` | `0` |
 
-Flags beat env vars, env vars beat defaults.
+Flags beat env vars, env vars beat defaults. The queue settings are
+explained in the Phase 3 section below.
 
 ### API keys
 
@@ -139,6 +145,10 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | GET | `/messages?since=&chatId=&limit=50&offset=0` | Replay stored messages in timestamp order (Phase 2) |
 | GET | `/messages/:id` | One stored message, `404` when absent (Phase 2) |
 | GET | `/messages/:id/status` | Delivery state for a message sent through this daemon (Phase 2) |
+| GET | `/queue?status=pending\|failed\|all` | Queued / processing items (Phase 3; `enabled: false` when queue mode is off) |
+| GET | `/queue/:id` | One queued item, `404` when absent (Phase 3) |
+| POST | `/queue/:id/cancel` | Cancel a queued item (Phase 3) |
+| POST | `/queue/retry-failed` | Re-queue every failed item (Phase 3) |
 | GET | `/chats?limit=50` | Recent chats |
 | GET | `/contacts?name=` | Address book, optionally filtered |
 | GET | `/history?chatId=&limit=50` | Message history for a chat |
@@ -239,6 +249,9 @@ curl -X POST $BASE/send-media \
 | `NOT_FOUND` | 404 | The `:id` in `/messages/:id/...` does not resolve to a message. |
 | `NOT_SUPPORTED` | 409 | The action is not possible: editing a message that is not your own editable text (or outside WhatsApp's edit window), or `POST /messages/:id/seen`. |
 | `NOT_READY` | 409 | The daemon is not `ready` yet. |
+| `DAILY_CAP_REACHED` | 429 | Queue mode: the daily send cap (`WA_DAILY_CAP`) is reached. Nothing is queued; try again tomorrow (UTC). |
+| `QUEUE_DISABLED` | 409 | A queue endpoint was called while queue mode is off. Start the daemon with `--queue` / `WA_QUEUE_ENABLED=1`. |
+| `NOT_CANCELLABLE` | 409 | The queue item is already processing, sent, failed or cancelled. |
 
 Response shapes: quote-reply returns the usual `/send` shape
 `{ok, to, messageId, timestamp, quotedMessageId}`; react returns
@@ -350,6 +363,118 @@ daemon. Limitation: a send that fails *before* WhatsApp assigns an id
 (e.g. `NOT_READY`, a number not on WhatsApp) has no `messageId` to key a
 status record on — its failure is reported by `POST /send` itself, with
 the reason in the error response.
+
+### Phase 3 — send queue with pacing / anti-ban + session health alerts
+
+Bulk sending that looks like spam gets the number flagged. Queue mode
+paces outbound traffic so a CRM can send in bulk without looking like a
+bot — and tells the CRM immediately when the session drops, instead of
+making it poll `/status`.
+
+**Enabling it.** Queue mode is OFF by default: with no flag and no env
+var, `POST /send` and `POST /send-media` stay synchronous exactly as
+before. Start the daemon with `--queue` (or `WA_QUEUE_ENABLED=1`) to turn
+it on. When it is on, both endpoints enqueue instead of sending and answer
+with the queued acknowledgement (HTTP 200):
+
+```json
+{"ok": true, "queued": true, "queueId": "q-m7x...", "to": "15551234567@c.us", "status": "queued", "position": 3}
+```
+
+`position` is 1-based among pending items. A single worker drains the
+queue in FIFO order, one recipient at a time — never parallel sends to
+different contacts faster than the delay. The worker only sends while the
+session is `ready`; items queued while the session is down wait (no
+attempts are burned) and drain once it is back. The queue is in-memory
+only: queued items do not survive a daemon restart. Delivery tracking
+(Phase 2) still applies to every message the worker actually sends,
+because it calls the same direct send path — check
+`GET /messages/:id/status` with the `messageId` from the queue item once
+it is `sent`.
+
+**Pacing config.** All four knobs are env vars or daemon flags (flags win):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `WA_SEND_DELAY_MS` / `--send-delay-ms` | `2000` | Minimum gap between two sends |
+| `WA_SEND_JITTER_MS` / `--send-jitter-ms` | `1000` | Extra random 0–jitter added to each gap, so spacing is not metronomic |
+| `WA_PER_CONTACT_COOLDOWN_MS` / `--per-contact-cooldown-ms` | `30000` | Never send two messages to the same contact faster than this |
+| `WA_DAILY_CAP` / `--daily-cap` | `0` (unlimited) | Max successful sends per UTC day |
+
+When the cap is set, the worker stops after N successful sends in a day
+(remaining items stay queued until the next UTC day) and any further
+enqueue answers `429 DAILY_CAP_REACHED`.
+
+**Queue endpoints.**
+
+```bash
+# List pending/processing items (queueId, to, status, queuedAt, attempts).
+# ?status=failed lists failed items; ?status=all lists everything.
+curl "$BASE/queue" -H "x-wa-token: $KEY"
+curl "$BASE/queue?status=failed" -H "x-wa-token: $KEY"
+
+# One item (404 NOT_FOUND when absent; 409 QUEUE_DISABLED when queue mode is off)
+curl "$BASE/queue/q-m7x..." -H "x-wa-token: $KEY"
+
+# Cancel a queued item (409 NOT_CANCELLABLE when it is already processing,
+# sent, failed or cancelled)
+curl -X POST "$BASE/queue/q-m7x.../cancel" -H "x-wa-token: $KEY"
+
+# Re-queue every failed item (attempts reset to 0)
+curl -X POST "$BASE/queue/retry-failed" -H "x-wa-token: $KEY"
+# {"ok":true,"retried":2,"queueIds":["q-...","q-..."]}
+```
+
+**Retries.** A failed send retries with exponential backoff (base = send
+delay: delay after attempt 1, 2× delay after attempt 2), up to 3 attempts,
+then the item is `failed` with the reason kept in `lastError` (e.g. the
+number is not on WhatsApp, or the session went down mid-send). A quoted
+`quotedMessageId` is still validated up front when the session is ready,
+so a bad quote fails fast with `400 INVALID_QUOTED_MESSAGE` instead of
+burning retries; when the session is down the worker validates at drain
+time.
+
+**Session health alerts.** The daemon emits these events on the SSE
+streams (`/receive`, `/login`) and as webhook events (subscribe an
+endpoint to them, e.g. `session.disconnected`) — no polling `/status` is
+needed to learn a disconnect. Every event carries
+`{state, lastError, timestamp, account}` (`timestamp` is epoch
+milliseconds on SSE; webhook payloads wrap the same fields in `data` with
+the envelope timestamp in seconds):
+
+| Event | When |
+| --- | --- |
+| `session.disconnected` | The WhatsApp Web session dropped (not a logout). The daemon starts reconnecting. |
+| `session.qr_required` | A QR code is waiting — the session needs re-linking. |
+| `session.reconnected` | The session came back after a disconnect (a first-ever `ready` does not emit this). |
+| `session.auth_failure` | WhatsApp rejected the session credentials (also still broadcast as the legacy `auth_failure` event). |
+
+A logout is not a `session.disconnected` — it keeps its existing
+`logged_out` event. `GET /status` keeps its shape and gains
+`lastDisconnectAt` and `lastQrAt` (epoch milliseconds, `null` when never)
+plus `queueEnabled` (whether queue mode is on).
+
+**Anti-ban operating rules.** The queue is pacing, not permission —
+WhatsApp still bans accounts that behave like spam. Operate the number
+like a human would:
+
+- **Dedicated number.** Send from a number used only for this business,
+  never a personal number, and never mix bulk traffic with personal chats.
+- **Opt-in only.** Message only people who asked to be contacted, and
+  honour opt-outs immediately. Cold bulk messaging is what gets numbers
+  banned.
+- **Warm-up.** A new or newly linked number starts slow — a handful of
+  sends a day, growing over weeks — before any bulk volume. Do not point
+  a fresh number at a full queue on day one.
+- **Human-like pacing.** Keep the defaults (2 s + up to 1 s jitter, 30 s
+  per-contact cooldown) as a floor, not a target to beat. Identical
+  messages sent back-to-back to many contacts look automated even when
+  spaced — vary the text, and keep the daily cap on for any bulk run.
+- **Watch the health events.** A `session.disconnected` or
+  `session.auth_failure` is a stop signal: pause queueing, check the
+  session, and only resume once `session.reconnected` arrives. Repeated
+  disconnects mean the number is being throttled — back off, do not push
+  through it.
 
 ### Hardening behaviour
 

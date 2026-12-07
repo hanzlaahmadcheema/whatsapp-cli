@@ -18,6 +18,12 @@ const WEBHOOK_EVENTS = Object.freeze([
   "media.received",
   "session.state",
   "session.qr",
+  // Phase 3 — session health alerts (emitted on disconnect, QR required,
+  // reconnect and auth failure; see docs/public-api.md).
+  "session.disconnected",
+  "session.qr_required",
+  "session.reconnected",
+  "session.auth_failure",
   "webhook.test",
 ]);
 

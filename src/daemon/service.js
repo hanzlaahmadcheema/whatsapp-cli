@@ -64,6 +64,12 @@ class WhatsAppService extends EventEmitter {
       this.lastError = null;
       this.refreshAccountInfo();
       this.refreshContactsCache().catch(() => {});
+      // Phase 3: only a ready that follows a disconnect is a reconnect —
+      // the first-ever ready is not.
+      if (this._wasDisconnected) {
+        this._wasDisconnected = false;
+        this.broadcast(this._sessionHealthEvent("session.reconnected"));
+      }
     });
     this.controller.on("recovery_success", ({ attempt }) => {
       this.lastError = null;
@@ -86,11 +92,43 @@ class WhatsAppService extends EventEmitter {
     this.sleepNotifier = opts.sleepNotifier || new SleepNotifier(opts.sleepOpts || {});
     this.sleepNotifier.on("suspend", () => this.handleSuspend());
     this.sleepNotifier.on("resume", () => this.handleResume());
+    // Phase 3 — session health tracking: timestamps for the last
+    // disconnect / QR request, surfaced on GET /status and in the
+    // session.* health events below. A disconnect only counts as a
+    // "reconnect" once the session comes back (ready after a disconnect).
+    this.lastDisconnectAt = null;
+    this.lastQrAt = null;
+    this._wasDisconnected = false;
+    // Phase 3 — send queue (default OFF). When enabled, send()/sendMedia()
+    // enqueue instead of sending immediately and the worker drains the
+    // queue with pacing. Pass a ready-made `sendQueue` (tests) or a
+    // resolved `queueConfig` ({enabled, delayMs, jitterMs,
+    // perContactCooldownMs, dailyCap}).
+    const { resolveQueueConfig, SendQueue } = require("./send-queue");
+    this._queueConfig =
+      opts.queueConfig || resolveQueueConfig({ env: opts.env || process.env });
+    this._sendQueue =
+      opts.sendQueue !== undefined
+        ? opts.sendQueue
+        : this._queueConfig.enabled
+          ? new SendQueue({
+              config: this._queueConfig,
+              isReady: () => this.state === STATE.READY,
+              sendFn: (item) =>
+                item.kind === "media"
+                  ? this._sendMediaDirect({ to: item.to, media: item.media, options: item.options })
+                  : this._sendDirect({ to: item.to, body: item.body, quotedMessageId: item.quotedMessageId }),
+            })
+          : null;
     // Forward raw client-level events the CLI cares about (QR, auth, message)
     // over SSE. The sub-controller also emits "state" so only wire one path.
     const client = this.controller.client;
     client.on("qr", (qr) => {
+      this.lastQrAt = Date.now();
       this.broadcast({ event: "qr", qr });
+      // Phase 3: health event — no polling /status needed to learn a QR
+      // is waiting.
+      this.broadcast(this._sessionHealthEvent("session.qr_required"));
     });
     client.on("ready", () => {
       this.lastError = null;
@@ -100,6 +138,19 @@ class WhatsAppService extends EventEmitter {
     client.on("auth_failure", (err) => {
       this.lastError = String((err && err.message) || err);
       this.broadcast({ event: "auth_failure", message: this.lastError });
+      // Phase 3: health event with the standard shape.
+      this.broadcast(this._sessionHealthEvent("session.auth_failure"));
+    });
+    // Phase 3: the raw client's `disconnected` event arrives on the
+    // wrapper as `disconnect` ({reason, isLogout}). A logout already has
+    // its own `logged_out` broadcast; a plain disconnect is a health event
+    // and starts the reconnect watch (see the controller "ready" handler).
+    client.on("disconnect", ({ reason, isLogout } = {}) => {
+      if (isLogout) return;
+      this.lastDisconnectAt = Date.now();
+      this.lastError = `WhatsApp session disconnected${reason ? `: ${reason}` : ""}. Reconnecting…`;
+      this._wasDisconnected = true;
+      this.broadcast(this._sessionHealthEvent("session.disconnected"));
     });
     const seenMsgIds = new Set();
     const forwardMsg = (msg) => {
@@ -306,7 +357,133 @@ class WhatsAppService extends EventEmitter {
 
   // ---- actions ----
 
+  // Phase 3 — one session-health event, one shape, on both SSE and
+  // webhooks: {event, state, lastError, timestamp, account}.
+  _sessionHealthEvent(event) {
+    return {
+      event,
+      state: this.state,
+      lastError: this.lastError,
+      timestamp: Date.now(),
+      account: this.account,
+    };
+  }
+
+  // Phase 3 — send queue accessors (null queue when queue mode is off).
+  queueEnabled() {
+    return Boolean(this._sendQueue);
+  }
+
+  getQueueConfig() {
+    return { ...this._queueConfig };
+  }
+
+  getQueueItems({ status = "pending" } = {}) {
+    if (!this._sendQueue) return { enabled: false, items: [], count: 0 };
+    const items = this._sendQueue.list({ status });
+    return { enabled: true, items, count: items.length };
+  }
+
+  getQueueItem(queueId) {
+    if (!this._sendQueue) return null;
+    const item = this._sendQueue.get(queueId);
+    return item ? this._sendQueue.view(item) : null;
+  }
+
+  cancelQueueItem(queueId) {
+    if (!this._sendQueue) {
+      return fail("QUEUE_DISABLED", "Queue mode is not enabled. Start the daemon with --queue or WA_QUEUE_ENABLED=1.");
+    }
+    const result = this._sendQueue.cancel(queueId);
+    if (!result.ok) return fail(result.code, result.message);
+    return ok({ queueId, status: "cancelled", item: result.item });
+  }
+
+  retryFailedQueue() {
+    if (!this._sendQueue) {
+      return fail("QUEUE_DISABLED", "Queue mode is not enabled. Start the daemon with --queue or WA_QUEUE_ENABLED=1.");
+    }
+    const result = this._sendQueue.retryFailed();
+    return ok({ retried: result.count, queueIds: result.retried });
+  }
+
+  // Phase 3 — enqueue a text send. Returns the queued acknowledgement
+  // {ok, queued: true, queueId, to, status: "queued", position}, or a
+  // failure (DAILY_CAP_REACHED / INVALID_QUOTED_MESSAGE / BAD_REQUEST).
+  // A quoted id is validated up front when the session is ready, so a bad
+  // quote still fails fast with 400 instead of burning retries in the
+  // worker; when the session is down the worker validates at drain time.
+  async _enqueueText({ to, body, quotedMessageId }) {
+    if (!to || !body) {
+      return fail("BAD_REQUEST", "`to` and `message` are required");
+    }
+    if (quotedMessageId && this.state === STATE.READY) {
+      const invalid = await this._validateQuotedMessageId(quotedMessageId);
+      if (invalid) return invalid;
+    }
+    const result = this._sendQueue.enqueue({ to, kind: "text", body, quotedMessageId });
+    if (!result.ok) return fail(result.code, result.message);
+    return ok({
+      queued: true,
+      queueId: result.item.queueId,
+      to,
+      status: "queued",
+      position: this._sendQueue.positionOf(result.item.queueId),
+    });
+  }
+
+  // Phase 3 — enqueue a media send (same acknowledgement shape).
+  async _enqueueMedia({ to, media, options = {} }) {
+    if (!to || !media) {
+      return fail("BAD_REQUEST", "`to` and media are required");
+    }
+    const result = this._sendQueue.enqueue({ to, kind: "media", media, options });
+    if (!result.ok) return fail(result.code, result.message);
+    return ok({
+      queued: true,
+      queueId: result.item.queueId,
+      to,
+      status: "queued",
+      position: this._sendQueue.positionOf(result.item.queueId),
+    });
+  }
+
+  // Phase 1 quote validation, shared by the direct send path and the
+  // queue enqueue path: null when the id quotes fine, a fail() result
+  // when it is malformed or unknown (nothing is sent in that case).
+  async _validateQuotedMessageId(quotedMessageId) {
+    const client = this.client;
+    if (!quotedMessageId || !client || typeof client.getMessageById !== "function") return null;
+    let quoted = null;
+    try {
+      quoted = await this._getMessageById(quotedMessageId);
+    } catch (err) {
+      return fail(
+        "INVALID_QUOTED_MESSAGE",
+        `Quoted message "${quotedMessageId}" is not a valid message id (${err && err.message ? err.message : err}). No message was sent.`
+      );
+    }
+    if (!quoted) {
+      if (this.state !== STATE.READY) {
+        return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
+      }
+      return fail(
+        "INVALID_QUOTED_MESSAGE",
+        `Quoted message "${quotedMessageId}" was not found and cannot be quoted. No message was sent.`
+      );
+    }
+    return null;
+  }
+
   async send({ to, body, quotedMessageId, ttl = 60000 }) {
+    // Phase 3: queue mode enqueues instead of sending immediately.
+    if (this._sendQueue) return this._enqueueText({ to, body, quotedMessageId });
+    return this._sendDirect({ to, body, quotedMessageId, ttl });
+  }
+
+  // The direct (synchronous) send path: what POST /send did before
+  // Phase 3, and what the queue worker calls for each drained item.
+  async _sendDirect({ to, body, quotedMessageId, ttl = 60000 }) {
     if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
     const client = this.client;
     if (!client || typeof client.sendMessage !== "function") {
@@ -322,26 +499,8 @@ class WhatsAppService extends EventEmitter {
       // for malformed ids; a valid-but-unknown id resolves to null. (If
       // the client had no getMessageById at all the check is skipped —
       // whatsapp-web.js 1.34.7 always provides it.)
-      if (quotedMessageId && typeof client.getMessageById === "function") {
-        let quoted = null;
-        try {
-          quoted = await this._getMessageById(quotedMessageId);
-        } catch (err) {
-          return fail(
-            "INVALID_QUOTED_MESSAGE",
-            `Quoted message "${quotedMessageId}" is not a valid message id (${err && err.message ? err.message : err}). No message was sent.`
-          );
-        }
-        if (!quoted) {
-          if (this.state !== STATE.READY) {
-            return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
-          }
-          return fail(
-            "INVALID_QUOTED_MESSAGE",
-            `Quoted message "${quotedMessageId}" was not found and cannot be quoted. No message was sent.`
-          );
-        }
-      }
+      const invalid = await this._validateQuotedMessageId(quotedMessageId);
+      if (invalid) return invalid;
       // whatsapp-web.js 1.34.7: sendMessage(chatId, content, { quotedMessageId })
       // sends a quote-reply to the given message id.
       const options = quotedMessageId ? { quotedMessageId } : undefined;
@@ -527,6 +686,14 @@ class WhatsAppService extends EventEmitter {
   }
 
   async sendMedia({ to, media, options = {} }) {
+    // Phase 3: queue mode enqueues instead of sending immediately.
+    if (this._sendQueue) return this._enqueueMedia({ to, media, options });
+    return this._sendMediaDirect({ to, media, options });
+  }
+
+  // The direct media send path: what POST /send-media did before Phase 3,
+  // and what the queue worker calls for each drained media item.
+  async _sendMediaDirect({ to, media, options = {} }) {
     if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
     const client = this.client;
     if (!client || typeof client.sendMessage !== "function") {
@@ -882,6 +1049,9 @@ class WhatsAppService extends EventEmitter {
   }
 
   stop() {
+    if (this._sendQueue && typeof this._sendQueue.stop === "function") {
+      this._sendQueue.stop();
+    }
     if (this.sleepNotifier && typeof this.sleepNotifier.stop === "function") {
       this.sleepNotifier.stop();
     }

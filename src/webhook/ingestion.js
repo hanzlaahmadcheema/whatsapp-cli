@@ -119,6 +119,16 @@ const EXCLUDED_WEBHOOK_EVENTS = new Set([
   "session.qr",
 ]);
 
+// Phase 3 — session health alerts. These are the only session.* events
+// that may reach the webhook queue; they are allow-listed in
+// isEventEligible below.
+const SESSION_HEALTH_EVENTS = new Set([
+  "session.disconnected",
+  "session.qr_required",
+  "session.reconnected",
+  "session.auth_failure",
+]);
+
 /**
  * Checks whether an incoming message or broadcast event originated from or targets
  * a WhatsApp Channel (Newsletter), broadcast channel, or status broadcast.
@@ -331,6 +341,13 @@ function isEventEligible(eventType, payload, accountInfo) {
   // 2. Excluded events are strictly rejected
   if (EXCLUDED_WEBHOOK_EVENTS.has(eventType)) {
     return false;
+  }
+
+  // 2b. Phase 3 — session health alerts are eligible as-is: they carry no
+  // message content, so no message-eligibility check applies. (The legacy
+  // "session.state" / "session.qr" types stay excluded above.)
+  if (SESSION_HEALTH_EVENTS.has(eventType)) {
+    return true;
   }
 
   // 3. Message and media received events must pass message eligibility
@@ -650,6 +667,27 @@ class WebhookBridge {
       this.ingestUpdate(rawEvent);
       return;
     }
+
+    // 5. Phase 3 — session health alerts: dispatched to subscribed
+    // webhook endpoints (and already broadcast to SSE subscribers by the
+    // service). The payload keeps the broadcast shape
+    // {state, lastError, timestamp, account} inside `data`.
+    if (SESSION_HEALTH_EVENTS.has(type)) {
+      const timestampMs =
+        typeof rawEvent.timestamp === "number" ? rawEvent.timestamp : Date.now();
+      const payload = createEventPayload({
+        event: type,
+        data: {
+          state: rawEvent.state || null,
+          lastError: rawEvent.lastError || null,
+          timestamp: timestampMs,
+        },
+        account: rawEvent.account || null,
+        timestamp: Math.floor(timestampMs / 1000),
+      });
+      this.dispatchToSubscribers(type, payload);
+      return;
+    }
   }
 
   /**
@@ -927,6 +965,7 @@ module.exports = {
   isIncomingMessageEligible,
   isEventEligible,
   resolveAccountInfo,
+  SESSION_HEALTH_EVENTS,
   WebhookBridge,
   CheckpointStore,
   MessageRecoveryCoordinator,

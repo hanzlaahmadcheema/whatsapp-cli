@@ -152,6 +152,7 @@ wa tui                                       # launch interactive terminal UI
 | `wa reconnect` | Trigger a controlled session recovery and browser re-probe |
 | `wa autostart [enable\|disable\|status]` | Manage systemd user services for background startup on login |
 | `wa daemon [--host <ip>] [--port <n>]` | Start the daemon in the foreground (or show its state with no flags) |
+| `wa daemon --queue [--send-delay-ms <n>] [--daily-cap <n>]` | Start the daemon with the Phase 3 send queue (paced, anti-ban bulk sending) |
 | `wa token <show\|rotate>` | Show the daemon API key, or rotate it (restart the daemon to apply) |
 | `wa stop` | Gracefully shut down the running background daemon |
 | `wa restart` | Restart the background daemon process |
@@ -185,7 +186,7 @@ the repo root. With no flags and no env vars the daemon stays loopback-only,
 exactly as before. Messages are durably stored under `.data/messages.jsonl`,
 so a restarted client can replay missed messages with
 `GET /messages?since=<unix-seconds>` and check outbound delivery with
-`GET /messages/:id/status`.
+`GET /messages/:id/status`.\n\nPhase 3 adds an opt-in send queue (`wa daemon --queue`, or\n`WA_QUEUE_ENABLED=1`): `POST /send` / `POST /send-media` enqueue and\nanswer `{ok, queued: true, queueId, to, status: "queued", position}`, and\na worker drains the queue one message at a time with a configurable delay\n+ jitter (`WA_SEND_DELAY_MS` 2000, `WA_SEND_JITTER_MS` 1000), a\nper-contact cooldown (`WA_PER_CONTACT_COOLDOWN_MS` 30000) and an optional\ndaily cap (`WA_DAILY_CAP`, 0 = unlimited, 429 `DAILY_CAP_REACHED` past\nit). Queue endpoints: `GET /queue`, `GET /queue/:id`,\n`POST /queue/:id/cancel`, `POST /queue/retry-failed` (failed sends retry\nwith exponential backoff, max 3 attempts). Session health is pushed, not\npolled: `session.disconnected`, `session.qr_required`,\n`session.reconnected` and `session.auth_failure` events go to SSE and to\nsubscribed webhook endpoints, each with `{state, lastError, timestamp,\naccount}`; `GET /status` also gains `lastDisconnectAt`, `lastQrAt` and\n`queueEnabled`.
 
 ---
 

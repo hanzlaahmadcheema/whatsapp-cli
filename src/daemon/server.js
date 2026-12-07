@@ -231,6 +231,25 @@ class DaemonServer {
       return this.handleResume(res);
     }
 
+    // Phase 3 — send queue: GET /queue, GET /queue/:id,
+    // POST /queue/:id/cancel, POST /queue/retry-failed. The retry-failed
+    // path is matched before the :id pattern, or "retry-failed" would be
+    // read as an id.
+    if (pathname === ROUTES.QUEUE && method === "GET") {
+      return this.handleQueueList(req, res);
+    }
+    if (pathname === ROUTES.QUEUE_RETRY_FAILED && method === "POST") {
+      return this.handleQueueRetryFailed(res);
+    }
+    const queueCancel = pathname.match(/^\/queue\/([^/]+)\/cancel$/);
+    if (queueCancel && method === "POST") {
+      return this.handleQueueCancel(res, decodeURIComponent(queueCancel[1]));
+    }
+    const queueItem = pathname.match(/^\/queue\/([^/]+)$/);
+    if (queueItem && method === "GET") {
+      return this.handleQueueGet(res, decodeURIComponent(queueItem[1]));
+    }
+
     // Phase 2 — durable replay + delivery status (GET only; the POST /
     // DELETE actions below are Phase 1). GET /messages lists the durable
     // store, GET /messages/:id returns one stored message,
@@ -294,12 +313,13 @@ class DaemonServer {
 
   // HTTP status for a service result: validation errors are 400, unknown
   // ids are 404, everything else that failed (not ready, not supported,
-  // send failures) is 409.
+  // send failures) is 409. The daily send cap is a 429 (Phase 3).
   resultStatus(result) {
     if (result.ok) return 200;
     const code = (result.error && result.error.code) || "";
     if (code === "BAD_REQUEST" || code.startsWith("INVALID_")) return 400;
     if (code === "NOT_FOUND") return 404;
+    if (code === "DAILY_CAP_REACHED") return 429;
     return 409;
   }
 
@@ -334,6 +354,10 @@ class DaemonServer {
       state: this.service.state,
       account: this.service.account,
       lastError: this.service.lastError,
+      // Phase 3 — session health: epoch-ms timestamps (null when never).
+      lastDisconnectAt: this.service.lastDisconnectAt || null,
+      lastQrAt: this.service.lastQrAt || null,
+      queueEnabled: typeof this.service.queueEnabled === "function" ? this.service.queueEnabled() : false,
       nodeVersion: process.version,
       appVersion: require("../../package.json").version,
     };
@@ -431,6 +455,50 @@ class DaemonServer {
       return this.json(res, 404, fail("NOT_FOUND", `No delivery record for message "${messageId}": it was never sent through this daemon.`));
     }
     return this.json(res, 200, ok(status));
+  }
+
+  // Phase 3 — GET /queue?status=pending|failed|all (default pending):
+  // pending/processing items with queueId, to, status, queuedAt, attempts.
+  // When queue mode is off the list is empty and enabled is false.
+  async handleQueueList(req, res) {
+    const qs = new URL(req.url, "http://x").searchParams;
+    const status = qs.get("status") || "pending";
+    if (!["pending", "failed", "all", "queued", "processing", "sent", "cancelled"].includes(status)) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`status` must be pending, failed, all, or a single queue status."));
+    }
+    const result = this.service.getQueueItems({ status });
+    return this.json(res, 200, ok(result));
+  }
+
+  // Phase 3 — GET /queue/:id: one queued item, 404 when absent.
+  async handleQueueGet(res, queueId) {
+    if (!this.service.queueEnabled()) {
+      return this.json(res, 409, fail("QUEUE_DISABLED", "Queue mode is not enabled. Start the daemon with --queue or WA_QUEUE_ENABLED=1."));
+    }
+    const item = this.service.getQueueItem(queueId);
+    if (!item) {
+      return this.json(res, 404, fail("NOT_FOUND", `No queued message with id "${queueId}".`));
+    }
+    return this.json(res, 200, ok({ item }));
+  }
+
+  // Phase 3 — POST /queue/:id/cancel: cancel a queued item (409 when it
+  // is already processing, sent, failed or cancelled).
+  async handleQueueCancel(res, queueId) {
+    const result = this.service.cancelQueueItem(queueId);
+    if (!result.ok) {
+      const code = result.error.code;
+      const status = code === "NOT_FOUND" ? 404 : 409;
+      return this.json(res, status, result);
+    }
+    return this.json(res, 200, result);
+  }
+
+  // Phase 3 — POST /queue/retry-failed: reset all failed items to queued.
+  async handleQueueRetryFailed(res) {
+    const result = this.service.retryFailedQueue();
+    if (!result.ok) return this.json(res, 409, result);
+    return this.json(res, 200, result);
   }
 
   async handleSendMedia(res, body) {

@@ -387,7 +387,7 @@ async function cmdLogout() {
 async function cmdDaemon(parsed) {
   const flags = (parsed && parsed.flags) || {};
   // `wa daemon` with no flags keeps its old meaning: show daemon state.
-  // With --host/--port/--tls-cert/--tls-key/--foreground/--detach (or
+  // With --host/--port/--tls-cert/--tls-key/--foreground/--detach/--queue (or
   // `wa daemon start`) it starts the daemon in the foreground instead.
   const wantsStart =
     (parsed && parsed.positional && parsed.positional[0] === "start") ||
@@ -397,7 +397,8 @@ async function cmdDaemon(parsed) {
     flags["tls-cert"] ||
     flags["tls-key"] ||
     flags.foreground ||
-    flags.detach;
+    flags.detach ||
+    flags.queue;
   if (wantsStart) {
     const argv = [];
     if (flags.host) argv.push("--host", String(flags.host));
@@ -406,6 +407,12 @@ async function cmdDaemon(parsed) {
     if (flags["tls-key"]) argv.push("--tls-key", String(flags["tls-key"]));
     if (flags.foreground) argv.push("--foreground");
     if (flags.detach) argv.push("--detach");
+    // Phase 3 — send queue flags are forwarded to the daemon entry point.
+    if (flags.queue) argv.push("--queue");
+    if (flags["send-delay-ms"]) argv.push("--send-delay-ms", String(flags["send-delay-ms"]));
+    if (flags["send-jitter-ms"]) argv.push("--send-jitter-ms", String(flags["send-jitter-ms"]));
+    if (flags["per-contact-cooldown-ms"]) argv.push("--per-contact-cooldown-ms", String(flags["per-contact-cooldown-ms"]));
+    if (flags["daily-cap"]) argv.push("--daily-cap", String(flags["daily-cap"]));
     const { main } = require("../daemon");
     await main(argv);
     return;

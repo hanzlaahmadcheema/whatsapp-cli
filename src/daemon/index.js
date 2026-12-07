@@ -23,6 +23,19 @@ function parseArgs(argv, env = process.env) {
     },
     env,
   });
+  // Phase 3 — send queue: --queue / WA_QUEUE_ENABLED=1 (default OFF),
+  // with pacing env vars / flags (see src/daemon/send-queue.js).
+  const { resolveQueueConfig } = require("./send-queue");
+  const queueConfig = resolveQueueConfig({
+    flags: {
+      queue: argv.includes("--queue"),
+      "send-delay-ms": idx("--send-delay-ms"),
+      "send-jitter-ms": idx("--send-jitter-ms"),
+      "per-contact-cooldown-ms": idx("--per-contact-cooldown-ms"),
+      "daily-cap": idx("--daily-cap"),
+    },
+    env,
+  });
   return {
     detach: argv.includes("--detach"),
     foreground: argv.includes("--foreground"),
@@ -35,6 +48,7 @@ function parseArgs(argv, env = process.env) {
     rateLimitPerMin: config.rateLimitPerMin,
     bodyLimitBytes: config.bodyLimitBytes,
     corsOrigins: config.corsOrigins,
+    queueConfig,
     readyTimeout: parseInt(idx("--ready-timeout") || String(DEFAULTS.readyTimeoutMs), 10),
   };
 }
@@ -68,6 +82,7 @@ async function main(argv = process.argv.slice(2)) {
     maxRecoveryAttempts: settings.maxRecoveryAttempts,
     networkTimeoutMs: settings.networkTimeoutMs,
     backoffBaseMs: settings.retryBackoffBaseMs,
+    queueConfig: args.queueConfig,
   });
   const server = new DaemonServer({
     service,
@@ -102,6 +117,14 @@ async function main(argv = process.argv.slice(2)) {
 
   const scheme = server.isHttps ? "https" : "http";
   console.log(`wa daemon listening on ${scheme}://${args.host}:${server.port} (pid ${process.pid})`);
+  if (args.queueConfig && args.queueConfig.enabled) {
+    const q = args.queueConfig;
+    console.log(
+      `Send queue enabled: delay ${q.delayMs}ms + jitter 0-${q.jitterMs}ms, ` +
+        `per-contact cooldown ${q.perContactCooldownMs}ms` +
+        (q.dailyCap > 0 ? `, daily cap ${q.dailyCap}` : ", no daily cap")
+    );
+  }
   if (args.host === "0.0.0.0") {
     console.log(
       "WARNING: the API is reachable on all interfaces. Keep the API key secret, " +
