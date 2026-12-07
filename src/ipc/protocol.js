@@ -20,6 +20,9 @@ const ROUTES = Object.freeze({
   // message) and GET /messages/:id/status (outbound delivery state).
   // Phase 3 adds the send queue: GET /queue, GET /queue/:id,
   // POST /queue/:id/cancel, POST /queue/retry-failed.
+  // Phase 4 — scoped API keys: GET /keys, POST /keys,
+  // POST /keys/:id/revoke, POST /keys/:id/rotate (admin only).
+  KEYS: "/keys",
   QUEUE: "/queue",
   QUEUE_RETRY_FAILED: "/queue/retry-failed",
   MESSAGES: "/messages",

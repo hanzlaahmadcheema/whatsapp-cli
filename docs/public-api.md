@@ -51,7 +51,8 @@ port, auto-generated token.
 | API key | — | `WA_API_KEY` | auto-generated, stored in `.data/daemon.json` |
 | TLS cert (PEM) | `--tls-cert` | `WA_TLS_CERT` | — |
 | TLS key (PEM) | `--tls-key` | `WA_TLS_KEY` | — |
-| Rate limit (req/min per IP+key) | — | `WA_RATE_LIMIT_PER_MIN` | `60` |
+| Rate limit (req/min per IP+key, plus per key) | — | `WA_RATE_LIMIT_PER_MIN` | `60` |
+| Scoped API keys (read/send/admin) | — | — | `.data/api-keys.json` (mode `0600`) |
 | JSON body cap | — | `WA_BODY_LIMIT` | `1mb` (`512kb`, `1024`, `2gb` also work) |
 | CORS origins (comma-separated) | — | `WA_CORS_ORIGINS` | none (CORS denied) |
 | Send queue | `--queue` | `WA_QUEUE_ENABLED` | off (`0`) — `POST /send` stays synchronous |
@@ -73,8 +74,12 @@ wa token rotate   # generate a new key (restart the daemon to apply it)
 - `WA_API_KEY`, when set, overrides the stored key. Rotate only takes effect
   once that variable is unset (the command warns you).
 - `wa token show` prints the key in full — treat its output as a secret.
-- The key is the *only* credential. There are no users, roles, or scopes:
-  anyone with the key can send, read, and manage the account.
+- The default key is the *admin* key: anyone with it can send, read, and
+  manage the account. For anything less than full access, hand out a
+  **scoped key** instead — see the Phase 4 section below (`wa keys create
+  --name <name> --scope read|send|admin`). Scoped keys are checked on
+  every route: a wrong scope answers `403 FORBIDDEN_SCOPE`, a missing or
+  invalid key answers `401 UNAUTHORIZED` as before.
 
 ### TLS
 
@@ -130,41 +135,51 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 `Retry-After` header. Oversized JSON bodies return `413` with code
 `BODY_TOO_LARGE`.
 
-| Method | Path | Description |
-| --- | --- | --- |
-| GET | `/health` | Liveness probe (`{ ok, state }`) |
-| GET | `/status` | Daemon state, linked account, versions |
-| GET | `/login` | SSE stream of QR / login events |
-| POST | `/send` | Send a text message (optional `quotedMessageId` for a quote-reply) |
-| POST | `/send-media` | Send an image/document (base64 payload; not subject to the 1 MB JSON cap) |
-| POST | `/messages/:id/react` | React to a message (`{emoji}`; empty string removes it) |
-| DELETE | `/messages/:id/react` | Remove the reaction from a message |
-| POST | `/messages/:id/edit` | Edit one of your own sent messages (`{text}`, 1–65,000 chars) |
-| DELETE | `/messages/:id` | Delete a message (`forEveryone` in body or query, default true) |
-| POST | `/messages/:id/seen` | Mark one message seen — NOT SUPPORTED (see below) |
-| GET | `/messages?since=&chatId=&limit=50&offset=0` | Replay stored messages in timestamp order (Phase 2) |
-| GET | `/messages/:id` | One stored message, `404` when absent (Phase 2) |
-| GET | `/messages/:id/status` | Delivery state for a message sent through this daemon (Phase 2) |
-| GET | `/queue?status=pending\|failed\|all` | Queued / processing items (Phase 3; `enabled: false` when queue mode is off) |
-| GET | `/queue/:id` | One queued item, `404` when absent (Phase 3) |
-| POST | `/queue/:id/cancel` | Cancel a queued item (Phase 3) |
-| POST | `/queue/retry-failed` | Re-queue every failed item (Phase 3) |
-| GET | `/chats?limit=50` | Recent chats |
-| GET | `/contacts?name=` | Address book, optionally filtered |
-| GET | `/history?chatId=&limit=50` | Message history for a chat |
-| GET | `/receive` | SSE stream of incoming messages |
-| GET | `/search?query=&scope=&limit=20&offset=0` | Search messages, media, contacts, chats |
-| GET | `/media/info?messageId=` | Metadata for a received attachment |
-| POST | `/media/download` | Download a received attachment |
-| GET | `/media/recent?chatId=&type=&limit=20` | Recently received media |
-| GET | `/media/stats` | Media storage statistics |
-| POST | `/media/clean` | Prune stored media |
-| POST | `/chat/seen` | Mark a chat read |
-| POST | `/chat/archive` | Archive / unarchive a chat |
-| POST | `/logout` | Log out and unlink the device |
-| POST | `/reconnect` | Controlled session recovery |
-| POST | `/suspend` / `/resume` | Pause / resume the session (sleep handling) |
-| * | `/webhooks/*` | Outbound webhook management (see `docs/webhooks.md`) |
+| Method | Path | Scope | Description |
+| --- | --- | --- | --- |
+| GET | `/health` | read | Liveness probe (`{ ok, state }`) |
+| GET | `/status` | read | Daemon state, linked account, versions |
+| GET | `/login` | admin | SSE stream of QR / login events |
+| POST | `/send` | send | Send a text message (optional `quotedMessageId` for a quote-reply) |
+| POST | `/send-media` | send | Send an image/document (base64 payload; not subject to the 1 MB JSON cap) |
+| POST | `/messages/:id/react` | send | React to a message (`{emoji}`; empty string removes it) |
+| DELETE | `/messages/:id/react` | send | Remove the reaction from a message |
+| POST | `/messages/:id/edit` | send | Edit one of your own sent messages (`{text}`, 1–65,000 chars) |
+| DELETE | `/messages/:id` | send | Delete a message (`forEveryone` in body or query, default true) |
+| POST | `/messages/:id/seen` | send | Mark one message seen — NOT SUPPORTED (see below) |
+| GET | `/messages?since=&chatId=&limit=50&offset=0` | read | Replay stored messages in timestamp order (Phase 2) |
+| GET | `/messages/:id` | read | One stored message, `404` when absent (Phase 2) |
+| GET | `/messages/:id/status` | read | Delivery state for a message sent through this daemon (Phase 2) |
+| GET | `/queue?status=pending\|failed\|all` | read | Queued / processing items (Phase 3; `enabled: false` when queue mode is off) |
+| GET | `/queue/:id` | read | One queued item, `404` when absent (Phase 3) |
+| POST | `/queue/:id/cancel` | send | Cancel a queued item (Phase 3) |
+| POST | `/queue/retry-failed` | send | Re-queue every failed item (Phase 3) |
+| GET | `/chats?limit=50` | read | Recent chats |
+| GET | `/contacts?name=` | read | Address book, optionally filtered |
+| GET | `/history?chatId=&limit=50` | read | Message history for a chat |
+| GET | `/receive` | read | SSE stream of incoming messages |
+| GET | `/search?query=&scope=&limit=20&offset=0` | read | Search messages, media, contacts, chats |
+| GET | `/media/info?messageId=` | read | Metadata for a received attachment |
+| POST | `/media/download` | read | Download a received attachment |
+| GET | `/media/recent?chatId=&type=&limit=20` | read | Recently received media |
+| GET | `/media/stats` | read | Media storage statistics |
+| POST | `/media/clean` | admin | Prune stored media |
+| POST | `/chat/seen` | send | Mark a chat read |
+| POST | `/chat/archive` | send | Archive / unarchive a chat |
+| POST | `/logout` | admin | Log out and unlink the device |
+| POST | `/reconnect` | admin | Controlled session recovery |
+| POST | `/suspend` / `/resume` | admin | Pause / resume the session (sleep handling) |
+| * | `/webhooks/*` | admin | Outbound webhook management (see `docs/webhooks.md`) |
+| GET | `/keys` | admin | List scoped API keys — never shows key values (Phase 4) |
+| POST | `/keys` | admin | Create a scoped key; plaintext returned once (Phase 4) |
+| POST | `/keys/:id/revoke` | admin | Revoke a key immediately (Phase 4) |
+| POST | `/keys/:id/rotate` | admin | Replace a key; old one stops working at once (Phase 4) |
+
+`Scope` is the minimum key scope for the route (Phase 4): a `read` key
+may use only `read` routes, a `send` key may use `read` and `send` routes,
+and an `admin` key (including the default `WA_API_KEY` / stored token)
+may use everything. A key with too little scope gets `403
+FORBIDDEN_SCOPE`.
 
 ### Examples
 
@@ -476,11 +491,117 @@ like a human would:
   disconnects mean the number is being throttled — back off, do not push
   through it.
 
+### Phase 4 — scoped API keys
+
+The default key (`WA_API_KEY` / the stored daemon token) is full admin.
+Scoped keys let a CRM hand out less than that: a read-only key for a
+dashboard, a send key for a bot, an admin key for an operator — and revoke
+one without breaking the others or rotating the master key.
+
+**Scopes.** Enforced in middleware on every route; the minimum scope per
+route is in the API reference table above.
+
+| Scope | May do |
+| --- | --- |
+| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/recent`, `/media/stats`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download` |
+| `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/chat/seen`, `/chat/archive`, `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed` |
+| `admin` | Everything, plus key management (`/keys/*`), `/logout`, `/reconnect`, `/suspend`, `/resume`, `/webhooks/*`, `POST /media/clean`, `GET /login` (SSE QR stream) |
+
+A key with too little scope gets `403 FORBIDDEN_SCOPE`; a missing or
+invalid key still gets `401 UNAUTHORIZED`. Note the two judgement calls:
+`POST /media/download` is `read` because it only reads a stored
+attachment, and `GET /login` is `admin` because its QR stream can link a
+new device.
+
+**Storage.** Keys live only on the server, in `.data/api-keys.json`
+(mode `0600`). Each record is `{id, name, scope, keyHash, createdAt,
+lastUsedAt, revoked}` — `keyHash` is the SHA-256 of the key; the plaintext
+is never stored, never logged, and never appears in browser code. If no
+keys file exists, the default key is the only key, so existing setups
+keep working unchanged. The daemon reads the file on every request, so
+keys created, revoked, or rotated with the CLI below take effect
+immediately — no daemon restart needed. `lastUsedAt` updates at most
+once a minute per key, so a busy key does not rewrite the file on every
+request.
+
+**CLI.**
+
+```bash
+# Create a read-only key for a dashboard (plaintext printed ONCE — copy it now)
+wa keys create --name crm-dashboard --scope read
+# API key: wa_9f2c...
+# Key id: key_3fa91c...
+
+# List keys (id, name, scope, created, last used, revoked — never the key)
+wa keys list
+
+# Revoke a key: it stops working immediately, nothing else is affected
+wa keys revoke key_3fa91c...
+
+# Rotate a key: new plaintext printed once, old one stops working at once
+wa keys rotate key_3fa91c...
+```
+
+`wa token show|rotate` keep working exactly as before for the default
+admin key.
+
+**Key management over REST** (admin only):
+
+```bash
+# Create (201; plaintext returned once, never again)
+curl -X POST "$BASE/keys" -H "x-wa-token: $KEY" \
+  -H "content-type: application/json" \
+  -d '{"name": "crm-dashboard", "scope": "read"}'
+# {"ok":true,"key":{"id":"key_...","name":"crm-dashboard","scope":"read",
+#   "createdAt":"...","lastUsedAt":null,"revoked":false},"plaintext":"wa_..."}
+
+# List (never includes key values or hashes)
+curl "$BASE/keys" -H "x-wa-token: $KEY"
+
+# Revoke / rotate
+curl -X POST "$BASE/keys/key_.../revoke" -H "x-wa-token: $KEY"
+curl -X POST "$BASE/keys/key_.../rotate" -H "x-wa-token: $KEY"
+# {"ok":true,"key":{...},"plaintext":"wa_..."} — old key dead immediately
+```
+
+Bad scope is `400 INVALID_SCOPE`; unknown id is `404 NOT_FOUND`;
+rotating a revoked key is `409 KEY_REVOKED`.
+
+**Rotation / revocation procedure.**
+
+- *Suspected leak:* revoke the key at once (`wa keys revoke <id>` or
+  `POST /keys/:id/revoke`). The leak is contained to that key's scope;
+  other keys keep working. Then create a fresh key for the affected
+  client.
+- *Routine rotation:* rotate (`wa keys rotate <id>`), hand the new
+  plaintext to the client, and confirm the client is using it before
+  deleting anything — rotation itself already killed the old key, so
+  there is no separate "old key" to clean up.
+- *Leaked default key:* rotate it with `wa token rotate` and restart the
+  daemon (the stored-token path still needs the restart); unset
+  `WA_API_KEY` first if it is set, or the env var keeps overriding the
+  rotated value.
+
+**Rate limiting per key.** The existing 60/min limit stays as a floor
+(per IP + key); on top of it, `WA_RATE_LIMIT_PER_MIN` (default 60) is
+also applied per key id, shared across IPs — so one key hammering the
+API from many addresses is still capped at 60/min total. Breaches answer
+`429 RATE_LIMITED` with a `Retry-After` header, in the usual shape.
+
+**Warning: keys are bearer credentials.** Anyone holding a key can use
+it — there is no second factor and no per-client identity beyond the
+key id. In public mode never serve the API over plain HTTP: use TLS
+(`--tls-cert`/`--tls-key`) or, preferably, the Caddy reverse proxy with
+automatic HTTPS, and firewall the daemon port so only the proxy can
+reach it. Never put a key in client-side (browser) code, a public repo,
+a URL, or a log line.
+
 ### Hardening behaviour
 
 - **Rate limiting:** 60 requests/minute per IP + API key by default
-  (`WA_RATE_LIMIT_PER_MIN`). Unauthenticated requests share one bucket per
-  IP, so a flood without a key cannot starve keyed clients.
+  (`WA_RATE_LIMIT_PER_MIN`), plus the same limit per key id across IPs
+  (Phase 4). Unauthenticated requests share one bucket per IP, so a
+  flood without a key cannot starve keyed clients.
 - **Body cap:** JSON bodies are capped at 1 MB by default (`WA_BODY_LIMIT`).
   `/send-media` is exempt because it carries base64 payloads (images up to
   16 MB, documents up to 100 MB, as documented for `wa send-image` /
@@ -498,13 +619,20 @@ like a human would:
   sniffed and then used to send messages as the account. Use TLS (daemon
   `--tls-cert`/`--tls-key`) or, preferably, a reverse proxy with automatic
   HTTPS.
-- **Rotate keys** with `wa token rotate` if one ever leaks, and restart the
-  daemon afterwards. The old key stops working on restart.
+- **Rotate keys** with `wa token rotate` (default key) or `wa keys
+  rotate <id>` (scoped key) if one ever leaks. A scoped key stops
+  working immediately on revoke/rotate, no restart needed; the default
+  key stops working on restart.
 - **Firewall the port.** Only the reverse proxy (or your own IPs) should
   reach the daemon. If you bind `0.0.0.0` without a proxy, the daemon warns
   you on startup.
-- **The key is full access.** There is no read-only key. Do not put it in
-  client-side code, public repos, or URLs.
+- **Hand out the least scope that works.** A dashboard gets a `read` key,
+  a sender gets a `send` key; only operators get `admin`. A leaked
+  read-only key cannot send messages or manage the account.
+- **Keys are bearer credentials.** Treat every key like a password: never
+  put one in client-side code, public repos, URLs, or logs, and never
+  serve the API over plain HTTP in public mode — use TLS or the Caddy
+  reverse proxy.
 - **WhatsApp's side is unchanged.** The API drives WhatsApp Web, which is
   unofficial automation. Bulk or spammy sending can still get the number
   flagged or banned, key or no key.
