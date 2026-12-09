@@ -298,6 +298,41 @@ test("phase7 pending store: register/match consumes on match, keeps live on non-
   assert.equal(store.match(CONTACT_JID, "1"), null);
 });
 
+test("phase7 pending store: @lid replies match @c.us registrations (TC-14a)", () => {
+  let now = 1_000_000;
+  const store = new PendingOptionsStore({ timeoutMs: 60000, nowFn: () => now });
+  const items = validateOptions(BUTTONS).options.items;
+  // Same digits, different suffix: registered under @c.us, reply in @lid.
+  store.register("244410113613956@c.us", { items, originalMessageId: "true_1" });
+  assert.deepEqual(store.match("244410113613956@lid", "2"), {
+    optionId: "afternoon",
+    label: "Afternoon",
+    originalMessageId: "true_1",
+  });
+  // Registered under @lid, reply in @lid.
+  store.register("244410113613956@lid", { items, originalMessageId: "true_2" });
+  assert.deepEqual(store.match("244410113613956@lid", "1"), {
+    optionId: "morning",
+    label: "Morning",
+    originalMessageId: "true_2",
+  });
+  // Distinct LID (live TC-14a: sent to a phone number, reply in a
+  // different-digit @lid chat) matches via the sent-id alias.
+  store.register("923124706501@c.us", {
+    items,
+    originalMessageId: "true_3",
+    aliases: ["244410113613956@lid"],
+  });
+  assert.deepEqual(store.match("244410113613956@lid", "3"), {
+    optionId: "evening",
+    label: "Evening",
+    originalMessageId: "true_3",
+  });
+  // pending() also resolves through the canonical keys.
+  store.register("244410113613956@c.us", { items, originalMessageId: "true_4" });
+  assert.equal(store.pending("244410113613956@lid").originalMessageId, "true_4");
+});
+
 test("phase7 pending store: entries expire after the timeout; re-register replaces", () => {
   let now = 1_000_000;
   const store = new PendingOptionsStore({ timeoutMs: 60000, nowFn: () => now });
@@ -423,6 +458,80 @@ test("phase7 service: inbound '2' emits interactive_reply and stores it; other r
   assert.equal(broadcast.filter((e) => e.event === "message").length, 1);
   assert.equal(broadcast.filter((e) => e.event === "interactive_reply").length, 0);
   assert.equal(service.getStoredMessage("false_15551234567@c.us_3EB0R3").interactiveReply, null);
+});
+
+// TC-14a live: sent to a phone number, the reply arrives in a
+// different-digit @lid chat. The sent message id carries that @lid
+// as its remote, so the pending entry is registered under it too.
+test("phase7 service: inbound '1' from a @lid chat matches options sent to a phone number (TC-14a)", async (t) => {
+  const LID = "244410113613956@lid";
+  const { service, mock } = await startTestService(t, {
+    mockOverrides: {
+      sendMessage: async (to, content, options = {}) => {
+        mock.sent.push({ to, content, options });
+        return { id: { _serialized: `true_244410113613956@lid_3EB0C213` } };
+      },
+    },
+  });
+  const broadcast = [];
+  service.subscribe((e) => broadcast.push(e));
+  const sent = await service.send({ to: "923124706501@c.us", body: "When?", options: BUTTONS });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.messageId, "true_244410113613956@lid_3EB0C213");
+  mock.emit(
+    "message",
+    rawMessage("false_244410113613956@lid_3EB02ECA", {
+      body: "1",
+      from: LID,
+      timestamp: NOW + 10,
+      id: { _serialized: "false_244410113613956@lid_3EB02ECA", fromMe: false, remote: LID },
+    })
+  );
+  // forwardMsg hydrates asynchronously only when a quote is present;
+  // this plain reply is processed synchronously, but await a tick
+  // anyway so the async handler has run.
+  await new Promise((r) => setTimeout(r, 10));
+  const reply = broadcast.find((e) => e.event === "interactive_reply");
+  assert.ok(reply, "interactive_reply event expected from @lid reply");
+  assert.equal(reply.optionId, "morning");
+  assert.equal(reply.originalMessageId, sent.messageId);
+  assert.equal(service.getStoredMessage("false_244410113613956@lid_3EB02ECA").interactiveReply.optionId, "morning");
+});
+
+// TC-3 live: a quote-reply whose _data has no hydrated quotedMsg,
+// only quotedStanzaID, and whose getQuotedMessage() returns the
+// quoted message — the stored summary must carry quotedMsg.
+test("phase7 service: inbound quote-reply is hydrated via getQuotedMessage (TC-3)", async (t) => {
+  const { service, mock } = await startTestService(t);
+  const broadcast = [];
+  service.subscribe((e) => broadcast.push(e));
+  const quoted = {
+    id: { _serialized: "true_244410113613956@lid_3EB0F1AB" },
+    from: "244410113613956@lid",
+    fromMe: false,
+    body: "Live test TC-3 A — please reply to this message with a quote.",
+    type: "chat",
+    hasMedia: false,
+  };
+  mock.emit(
+    "message",
+    rawMessage("false_244410113613956@lid_3EB0563D", {
+      body: "quoted reply here",
+      from: "244410113613956@lid",
+      timestamp: NOW + 10,
+      hasQuotedMsg: false,
+      _data: { quotedStanzaID: "true_244410113613956@lid_3EB0F1AB", quotedParticipant: "244410113613956@lid" },
+      getQuotedMessage: async () => quoted,
+      id: { _serialized: "false_244410113613956@lid_3EB0563D", fromMe: false, remote: "244410113613956@lid" },
+    })
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  const stored = service.getStoredMessage("false_244410113613956@lid_3EB0563D");
+  assert.ok(stored, "reply should be stored");
+  assert.equal(stored.hasQuotedMsg, true);
+  assert.ok(stored.quotedMsg, "quotedMsg should be hydrated");
+  assert.equal(stored.quotedMsg.id, "true_244410113613956@lid_3EB0F1AB");
+  assert.equal(stored.quotedMsg.body, "Live test TC-3 A — please reply to this message with a quote.");
 });
 
 test("phase7 service: label reply matches; free text and out-of-range do not; own messages never match", async (t) => {
@@ -651,14 +760,52 @@ test("phase7 profile: updateProfile validates input and reports unsupported clie
   assert.equal(noName.mock.calls.setStatus, undefined);
 
   // setDisplayName returning false (WhatsApp refused) is NOT_SUPPORTED.
+  // TC-13: the refusal is per-field — the about update is still
+  // attempted independently instead of being short-circuited.
   const refused = await startTestService(t, {
     mockOverrides: { setDisplayName: async () => false },
   });
   const refusedResult = await refused.service.updateProfile({ name: "New", about: "x" });
   assert.equal(refusedResult.ok, false);
   assert.equal(refusedResult.error.code, "NOT_SUPPORTED");
-  // ...and the about text was NOT set after the refused name change.
-  assert.equal(refused.mock.calls.setStatus, undefined);
+  assert.equal(refusedResult.results.name.ok, false);
+  assert.equal(refusedResult.results.name.code, "NOT_SUPPORTED");
+  assert.equal(refusedResult.results.about.ok, true);
+  assert.equal(refused.mock.calls.setStatus, "x");
+
+  // setStatus throwing "setMyStatus is not a function" (live TC-13:
+  // WhatsApp Web no longer exposes it) is NOT_SUPPORTED, honestly,
+  // with the real message surfaced — not PROFILE_UPDATE_FAILED.
+  const noAbout = await startTestService(t, {
+    mockOverrides: {
+      setStatus: async () => {
+        throw new Error("window.require(...).setMyStatus is not a function");
+      },
+    },
+  });
+  const aboutResult = await noAbout.service.updateProfile({ name: "New", about: "x" });
+  assert.equal(aboutResult.ok, false);
+  assert.equal(aboutResult.error.code, "NOT_SUPPORTED");
+  assert.equal(aboutResult.results.about.ok, false);
+  assert.equal(aboutResult.results.about.code, "NOT_SUPPORTED");
+  assert.equal(aboutResult.results.about.message.includes("setMyStatus"), true);
+  // The name update still succeeded independently.
+  assert.equal(aboutResult.results.name.ok, true);
+  assert.equal(noAbout.mock.calls.setDisplayName, "New");
+
+  // A different setStatus throw is surfaced with its real message.
+  const aboutThrow = await startTestService(t, {
+    mockOverrides: {
+      setStatus: async () => {
+        throw new Error("boom-timeout");
+      },
+    },
+  });
+  const throwResult = await aboutThrow.service.updateProfile({ about: "x" });
+  assert.equal(throwResult.ok, false);
+  assert.equal(throwResult.error.code, "PROFILE_UPDATE_FAILED");
+  assert.equal(throwResult.error.message, "boom-timeout");
+  assert.equal(throwResult.results.about.message, "boom-timeout");
 });
 
 // ---------------------------------------------------------------------------
