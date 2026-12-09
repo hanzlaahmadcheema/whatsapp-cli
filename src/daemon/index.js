@@ -37,7 +37,12 @@ function parseArgs(argv, env = process.env) {
   const { resolveQueueConfig } = require("./send-queue");
   const queueConfig = resolveQueueConfig({
     flags: {
-      queue: argv.includes("--queue"),
+      // --queue is a boolean flag with no --no-queue counterpart, so pass
+      // undefined (not false) when it is absent: resolveQueueConfig treats
+      // an explicit false as "flag wins" and would ignore WA_QUEUE_ENABLED.
+      // Passing undefined lets the env var win, per the documented
+      // precedence: explicit flag > env var > default OFF.
+      queue: argv.includes("--queue") ? true : undefined,
       "send-delay-ms": idx("--send-delay-ms"),
       "send-jitter-ms": idx("--send-jitter-ms"),
       "per-contact-cooldown-ms": idx("--per-contact-cooldown-ms"),
