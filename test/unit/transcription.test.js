@@ -216,6 +216,10 @@ test("TranscriptionRunner verifies model availability and transcribes audio", as
   // 1. Check model status
   const modelStatus = await runner.checkModelStatus();
   assert.equal(modelStatus.ok, true);
+  if (!modelStatus.available) {
+    t.skip(`Whisper model is not cached locally: ${modelStatus.modelRepo}`);
+    return;
+  }
   assert.equal(modelStatus.available, true);
   assert.ok(modelStatus.resolved_path);
 
@@ -226,7 +230,21 @@ test("TranscriptionRunner verifies model availability and transcribes audio", as
     try { fs.unlinkSync(tmpWav); } catch (_) {}
   });
 
-  const result = await runner.transcribe(tmpWav);
+  let result;
+  try {
+    result = await runner.transcribe(tmpWav);
+  } catch (error) {
+    const runtimeUnavailable =
+      error.code === "MODEL_NOT_FOUND" ||
+      /model weights not found|No module named ['\"](?:faster_whisper|ctranslate2)/i.test(
+        error.message
+      );
+    if (runtimeUnavailable) {
+      t.skip(`Whisper runtime or model is unavailable: ${error.message}`);
+      return;
+    }
+    throw error;
+  }
   assert.equal(result.ok, true);
   assert.equal(typeof result.text, "string");
   assert.equal(typeof result.language, "string");

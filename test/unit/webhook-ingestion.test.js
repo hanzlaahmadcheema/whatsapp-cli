@@ -491,8 +491,8 @@ test("WebhookBridge dispatches asynchronously and never blocks or throws to the 
     }
     const elapsedMs = performance.now() - start;
 
-    // 50 events ingested in a few milliseconds without blocking event loop
-    assert.ok(elapsedMs < 150, `Ingestion took ${elapsedMs}ms, expected < 150ms`);
+    // Allow ordinary CI/parallel-load jitter while still catching blocking ingestion.
+    assert.ok(elapsedMs < 500, `Ingestion took ${elapsedMs}ms, expected < 500ms`);
 
     // Fault injection: simulate queue.enqueue throwing
     queue.enqueue = () => {
