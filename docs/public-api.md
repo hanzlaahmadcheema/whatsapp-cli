@@ -142,6 +142,15 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | GET | `/login` | admin | SSE stream of QR / login events |
 | POST | `/send` | send | Send a text message (optional `quotedMessageId` for a quote-reply) |
 | POST | `/send-media` | send | Send an image/document (base64 payload; not subject to the 1 MB JSON cap) |
+| POST | `/send-audio` | send | Send an audio file as audio (base64 payload; audio ≤ 16 MB) (Phase 6) |
+| POST | `/send-voice-note` | send | Send an audio file as a voice note, opus/ogg preferred (Phase 6) |
+| GET | `/groups?limit=50` | read | List groups (`{id, name, participantsCount, timestamp, lastMessage}`) (Phase 6) |
+| GET | `/groups/:id` | read | Group detail (Phase 6) |
+| GET | `/groups/:id/participants` | read | Group participants (`{id, name, number, isAdmin}`) (Phase 6) |
+| POST | `/groups/:id/add` | send | Add participants (`{numbers: []}`) (Phase 6) |
+| POST | `/groups/:id/remove` | send | Remove participants (`{numbers: []}`) (Phase 6) |
+| POST | `/groups/:id/promote` | send | Promote participants to admin (`{numbers: []}`) (Phase 6) |
+| POST | `/groups/:id/demote` | send | Demote participants from admin (`{numbers: []}`) (Phase 6) |
 | POST | `/messages/:id/react` | send | React to a message (`{emoji}`; empty string removes it) |
 | DELETE | `/messages/:id/react` | send | Remove the reaction from a message |
 | POST | `/messages/:id/edit` | send | Edit one of your own sent messages (`{text}`, 1–65,000 chars) |
@@ -261,6 +270,53 @@ curl -N $BASE/receive -H "x-wa-token: $KEY"
 curl -X POST $BASE/send-media \
   -H "x-wa-token: $KEY" -H "content-type: application/json" \
   -d '{"to": "15551234567@c.us", "data": "data:image/jpeg;base64,/9j/...", "caption": "Hi"}'
+
+# Send an audio file as audio (base64 or a server-side file path; audio
+# is capped at 16 MB; a non-audio mimetype is 400 INVALID_MEDIA).
+# `caption` is optional; the file is sent as audio, not as a document.
+curl -X POST $BASE/send-audio \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "data": "T2dnUwACAAAAAAAAAAA...", "mimetype": "audio/ogg", "filename": "note.ogg", "caption": "Listen to this"}'
+# {"ok":true,"to":"...","messageId":"...","timestamp":...,"kind":"audio",...}
+
+# Send the same audio as a voice note (no caption). The native format
+# is opus in an ogg container (audio/ogg); other audio/* types are
+# handed to WhatsApp Web's media prep, which transcodes when it can.
+curl -X POST $BASE/send-voice-note \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "data": "T2dnUwACAAAAAAAAAAA...", "mimetype": "audio/ogg", "filename": "note.ogg"}'
+# {"ok":true,"to":"...","messageId":"...","timestamp":...,"kind":"voice-note",...}
+
+# Groups: list, detail, participants, membership changes. The :id is
+# the group JID (...@g.us, URL-encoded). `numbers` are international
+# phone numbers (no "+") or @c.us JIDs; the result is the per-participant
+# outcome from whatsapp-web.js, keyed by JID.
+curl "$BASE/groups?limit=50" -H "x-wa-token: $KEY"
+# {"ok":true,"count":2,"groups":[{"id":"1203630...@g.us","name":"Team","participantsCount":4,"timestamp":1765000000,"lastMessage":{...}}]}
+curl "$BASE/groups/1203630...%40g.us" -H "x-wa-token: $KEY"
+curl "$BASE/groups/1203630...%40g.us/participants" -H "x-wa-token: $KEY"
+# {"ok":true,"groupId":"...","count":4,"participants":[{"id":"15551234567@c.us","name":"Alice","number":"15551234567","isAdmin":true}]}
+curl -X POST "$BASE/groups/1203630...%40g.us/add" \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"numbers": ["15550001111"]}'
+curl -X POST "$BASE/groups/1203630...%40g.us/remove" \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"numbers": ["15550001111"]}'
+curl -X POST "$BASE/groups/1203630...%40g.us/promote" \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"numbers": ["15550001111"]}'
+# demote works the same way.
+
+# Sending to a group JID via POST /send keeps working unchanged.
+curl -X POST $BASE/send \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "1203630...@g.us", "message": "Hello group"}'
+
+# Search over REST (see the Phase 6 section below for the full query).
+curl "$BASE/search?query=invoice&scope=messages&limit=20&offset=0" -H "x-wa-token: $KEY"
+curl "$BASE/search?query=Alice&scope=contacts" -H "x-wa-token: $KEY"
+curl "$BASE/contacts?name=Ali" -H "x-wa-token: $KEY"
+curl "$BASE/chats?limit=20" -H "x-wa-token: $KEY"
 ```
 
 ### Message actions — error codes and limits
@@ -512,8 +568,8 @@ route is in the API reference table above.
 
 | Scope | May do |
 | --- | --- |
-| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/recent`, `/media/stats`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download` |
-| `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/chat/seen`, `/chat/archive`, `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed` |
+| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/recent`, `/media/stats`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download`, `GET /groups`, `/groups/:id`, `/groups/:id/participants` (Phase 6) |
+| `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/send-audio`, `/send-voice-note` (Phase 6), `/chat/seen`, `/chat/archive`, `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed`, `POST /groups/:id/add`, `/remove`, `/promote`, `/demote` (Phase 6) |
 | `admin` | Everything, plus key management (`/keys/*`), `/logout`, `/reconnect`, `/suspend`, `/resume`, `/webhooks/*`, `POST /media/clean`, `GET /login` (SSE QR stream) |
 
 A key with too little scope gets `403 FORBIDDEN_SCOPE`; a missing or
@@ -711,6 +767,91 @@ is no shared multi-number daemon. A session's QR, messages, media,
 queue and webhooks are all separate, and there is no cross-session
 send: to message as another number, call that session's daemon.
 
+### Phase 6 — media/voice, groups, REST search
+
+The CRM can now do over REST everything it could do over MCP, plus
+voice notes and group management.
+
+**Voice / audio sends.** `POST /send-audio` and `POST /send-voice-note`
+take the same body shape as `/send-media` — `{to, filePath|data+base64,
+mimetype, filename?}` plus an optional `caption` for `/send-audio`
+only — and answer the same shape as `/send-media`, with an extra
+`kind: "audio"` / `kind: "voice-note"` field. Both are `send`-scoped,
+exempt from the 1 MB JSON body cap like `/send-media`, and honour queue
+mode (Phase 3): when the queue is on they enqueue and answer the queued
+acknowledgement instead of sending immediately. Delivery tracking
+(Phase 2) applies to both, keyed by the returned `messageId`.
+
+- **Limits.** Audio is capped at **16 MB** (the same as images;
+  documents stay at 100 MB). The cap is enforced when the media is
+  loaded — a file or base64 payload over it is `400 INVALID_MEDIA`
+  before anything is sent. A body whose `mimetype` is not `audio/*`
+  is also `400 INVALID_MEDIA`.
+- **Voice notes are natively supported** by whatsapp-web.js 1.34.7:
+  `sendMessage` with `sendAudioAsVoice: true` sets `isPtt` in the
+  injected media prep, which generates the waveform and sends the
+  audio as a voice message. No `409 NOT_SUPPORTED` path is needed.
+  The native format is opus in an ogg container (`audio/ogg`); other
+  `audio/*` types (mp3, m4a, wav) are handed to WhatsApp Web's media
+  prep, which transcodes when it can — if it cannot, the send fails
+  with `SEND_MEDIA_FAILED` (409) and nothing is sent as a document.
+  Voice notes never fall back to a document send.
+- **Errors.** Missing `to` or media is `400 BAD_REQUEST`; non-audio
+  or oversized media is `400 INVALID_MEDIA`; a daemon that is not
+  `ready` is `409 NOT_READY` (same as `/send-media`).
+
+**Groups.** `GET /groups?limit=` (default 50, clamped 1–200) lists
+only group chats, each `{id, name, participantsCount, timestamp,
+lastMessage}` — the same `lastMessage` shape as `GET /chats`.
+`GET /groups/:id` returns the detail (the list shape plus
+`description`, `owner`, `createdAt` (unix seconds), `isGroup: true`).
+`GET /groups/:id/participants` returns `{groupId, count,
+participants: [{id, name, number, isAdmin}]}`; `name` comes from the
+contact cache and falls back to the number when the participant is not
+a known contact. `POST /groups/:id/add|remove|promote|demote` take
+`{numbers: [...]}` (international numbers, no `+`, or `@c.us` JIDs)
+and return `{groupId, action, results}` where `results` is the
+whatsapp-web.js per-participant outcome keyed by JID (for `add`:
+`{code, message, isInviteV4Sent}` — code 200 added, 403 invite-only,
+404 not on WhatsApp, 408 recently left, 409 already a member, 419
+group full). Reads are `read`-scoped; the four mutations are
+`send`-scoped. Errors: unknown group `404 NOT_FOUND`; a `:id` that is
+a 1:1 chat `400 INVALID_GROUP`; empty/malformed `numbers`
+`400 BAD_REQUEST`. Sending to a group JID (`...@g.us`) via the existing
+`POST /send` is unchanged.
+
+**REST search.** `GET /search` was already wired in the daemon; this
+phase verifies it and documents the full query string:
+
+```text
+GET /search?query=&scope=all|messages|media|contacts|chats&chatId=&sender=&type=&since=&until=&limit=&offset=
+```
+
+`query` (or `q`) is the free-text query; `scope` defaults to `all`;
+`chatId` narrows to one chat; `sender` filters by sender JID, number
+or name; `type` filters message/media types (`all`, `chat`, `image`,
+`document`, `video`, `audio`); `since`/`until` accept unix timestamps
+or dates (`2026-12-01`, `yesterday`, `last week` — see
+`src/search/date-parser.js`); `limit` defaults to 20 (max 100),
+`offset` pages forward. The response is `{ok, query, scope,
+totalMatches, count, offset, limit, results: [...]}` with each result
+`{resultType, id, chatId, chatName, senderId, senderName, timestamp,
+content, filename, caption, relevanceScore, matchedFields,
+scoreDetails, metadata}`. An unknown `scope` matches nothing and
+returns an empty result set (it is not an error). Search is
+`read`-scoped. `GET /contacts?name=` and `GET /chats?limit=` return
+the same shapes as the MCP tools: contacts are `{id, name, number}`
+(filtered case-insensitively by name when `name` is given); chats are
+`{id, name, isGroup, timestamp, unreadCount, archived, pinned,
+isMuted, lastMessage}`.
+
+**Media endpoints, verified under scoped keys.** All six pre-existing
+media endpoints work over the public API with the scopes in the
+reference table: `/send-media` (`send`), `/media/info`, `/media/recent`,
+`/media/stats` (`read`), `POST /media/download` (`read` — it only reads
+a stored attachment), and `/media/clean` (`admin` only — a `read` or
+`send` key gets `403 FORBIDDEN_SCOPE`).
+
 ### Hardening behaviour
 
 - **Rate limiting:** 60 requests/minute per IP + API key by default
@@ -718,8 +859,9 @@ send: to message as another number, call that session's daemon.
   (Phase 4). Unauthenticated requests share one bucket per IP, so a
   flood without a key cannot starve keyed clients.
 - **Body cap:** JSON bodies are capped at 1 MB by default (`WA_BODY_LIMIT`).
-  `/send-media` is exempt because it carries base64 payloads (images up to
-  16 MB, documents up to 100 MB, as documented for `wa send-image` /
+  `/send-media`, `/send-audio` and `/send-voice-note` are exempt because
+  they carry base64 payloads (images up to 16 MB, audio up to 16 MB,
+  documents up to 100 MB, as documented for `wa send-image` /
   `wa send-file`).
 - **CORS:** denied by default — no CORS headers are emitted at all. Set
   `WA_CORS_ORIGINS=https://app.example.com,https://other.example.com` to

@@ -837,6 +837,204 @@ class WhatsAppService extends EventEmitter {
     }
   }
 
+  // ---- Phase 6: audio / voice notes ----
+  // whatsapp-web.js 1.34.7 supports voice notes natively: sendMessage
+  // with { sendAudioAsVoice: true } sets isPtt in the injected media
+  // prep, which generates the waveform and sends the audio as a voice
+  // message (ptt). The native format is opus in an ogg container
+  // (audio/ogg); other audio/* types are handed to WhatsApp Web's media
+  // prep, which transcodes when it can and rejects when it cannot — a
+  // rejection surfaces here as SEND_AUDIO_FAILED, never as a silent
+  // document send. Both paths share the media send machinery (queue
+  // mode, delivery tracking) with /send-media: the only difference is
+  // the sendAudioAsVoice flag and the caption (voice notes take none).
+  async sendAudio({ to, media, options = {} }) {
+    if (this._sendQueue) {
+      return this._enqueueMedia({
+        to,
+        media,
+        options: { caption: options.caption || undefined, sendAudioAsVoice: false },
+      });
+    }
+    const result = await this._sendMediaDirect({
+      to,
+      media,
+      options: { caption: options.caption || undefined, sendAudioAsVoice: false },
+    });
+    return result.ok ? { ...result, kind: "audio" } : result;
+  }
+
+  async sendVoiceNote({ to, media }) {
+    if (this._sendQueue) {
+      return this._enqueueMedia({ to, media, options: { sendAudioAsVoice: true } });
+    }
+    const result = await this._sendMediaDirect({
+      to,
+      media,
+      options: { sendAudioAsVoice: true },
+    });
+    return result.ok ? { ...result, kind: "voice-note" } : result;
+  }
+
+  // ---- Phase 6: groups ----
+  // Group data comes from whatsapp-web.js 1.34.7 GroupChat objects
+  // (client.getChats() / getChatById()): isGroup, groupMetadata
+  // (participants, owner, desc, creation), and the add/remove/promote/
+  // demote participant methods. Sending to a group JID (...@g.us) via
+  // POST /send already works — sendMessage takes the JID as-is — and is
+  // unchanged by this phase.
+
+  // One group as listed: {id, name, participantsCount, timestamp,
+  // lastMessage}. participantsCount is null when the client did not
+  // hydrate group metadata for that chat.
+  _groupSummary(chat) {
+    const participants =
+      chat.participants || (chat.groupMetadata && chat.groupMetadata.participants) || null;
+    return {
+      id: (chat.id && (chat.id._serialized || chat.id)) || "",
+      name: chat.name || chat.formattedTitle || "",
+      participantsCount: Array.isArray(participants) ? participants.length : null,
+      timestamp: chat.timestamp || null,
+      lastMessage: chat.lastMessage
+        ? messageSummary(chat.lastMessage, {
+            contactCache: this._contactCache,
+            chat,
+            myNumber: this.account?.number,
+          })
+        : null,
+    };
+  }
+
+  async getGroups({ limit = 50 } = {}) {
+    if (this.state !== STATE.READY || !this.client || typeof this.client.getChats !== "function") {
+      return [];
+    }
+    try {
+      const chats = await this.withClient("getGroups", () => this.client.getChats());
+      if (!Array.isArray(chats)) return [];
+      return chats
+        .filter((c) => c.isGroup)
+        .slice(0, Math.max(1, Math.min(limit || 50, 200)))
+        .map((c) => this._groupSummary(c));
+    } catch (err) {
+      if (this.isFrameError(err)) {
+        this.lastError = "getGroups failed: WhatsApp page reloaded — reconnecting";
+        await this.recoverFromFrameFailure("getGroups");
+      }
+      return [];
+    }
+  }
+
+  // Resolve a group chat by id, or return a fail() result. A chat that
+  // exists but is not a group is INVALID_GROUP (400); an unknown id is
+  // NOT_FOUND (404). The id is used as-is: group ids are
+  // "<digits>-<digits>@g.us" and must NOT go through toJid(), which
+  // would rewrite them as a @c.us contact JID.
+  async _getGroupChat(groupId) {
+    if (!groupId) return fail("BAD_REQUEST", "`groupId` is required.");
+    if (this.state !== STATE.READY) {
+      return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    }
+    const client = this.client;
+    if (!client || typeof client.getChatById !== "function") {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
+    }
+    let chat = null;
+    try {
+      chat = await this.withClient("getGroupById", () => client.getChatById(groupId));
+    } catch (err) {
+      return fail("NOT_FOUND", `Group with ID "${groupId}" was not found (${err && err.message ? err.message : err}).`);
+    }
+    if (!chat) return fail("NOT_FOUND", `Group with ID "${groupId}" was not found.`);
+    if (!chat.isGroup) {
+      return fail("INVALID_GROUP", `Chat "${groupId}" exists but is not a group.`);
+    }
+    return chat;
+  }
+
+  async getGroup(groupId) {
+    const chat = await this._getGroupChat(groupId);
+    if (chat && chat.ok === false) return chat;
+    const summary = this._groupSummary(chat);
+    const metadata = chat.groupMetadata || {};
+    return ok({
+      ...summary,
+      description: chat.description || metadata.desc || "",
+      owner: (metadata.owner && (metadata.owner._serialized || metadata.owner)) || chat.owner || null,
+      createdAt: chat.createdAt ? Math.floor(new Date(chat.createdAt).getTime() / 1000) : null,
+      isGroup: true,
+    });
+  }
+
+  async getGroupParticipants(groupId) {
+    const chat = await this._getGroupChat(groupId);
+    if (chat && chat.ok === false) return chat;
+    const participants =
+      chat.participants || (chat.groupMetadata && chat.groupMetadata.participants) || [];
+    const list = (Array.isArray(participants) ? participants : []).map((p) => {
+      const id = (p.id && (p.id._serialized || p.id)) || String(p.id || "");
+      const name =
+        (this._contactCache && this._contactCache.resolveSenderName
+          ? this._contactCache.resolveSenderName(id)
+          : null) || null;
+      return {
+        id,
+        name,
+        number: id.split("@")[0] || "",
+        isAdmin: p.isAdmin === true || p.isSuperAdmin === true,
+      };
+    });
+    return ok({ groupId, count: list.length, participants: list });
+  }
+
+  // Shared membership mutation: resolve each number to a contact JID,
+  // call the GroupChat method, and return the library's per-participant
+  // result verbatim (keyed by JID: {code, message, isInviteV4Sent} for
+  // add; the library's own shape for remove/promote/demote).
+  async _mutateGroupParticipants(groupId, numbers, method) {
+    if (!Array.isArray(numbers) || numbers.length === 0) {
+      return fail("BAD_REQUEST", "`numbers` is required and must be a non-empty array of phone numbers (international format, no \"+\").");
+    }
+    const invalid = numbers.filter((n) => typeof n !== "string" || !n.trim());
+    if (invalid.length > 0) {
+      return fail("BAD_REQUEST", "`numbers` must be an array of non-empty strings.");
+    }
+    const chat = await this._getGroupChat(groupId);
+    if (chat && chat.ok === false) return chat;
+    if (typeof chat[method] !== "function") {
+      return fail("NOT_SUPPORTED", `This client version does not support ${method} on groups.`);
+    }
+    const { toJid } = require("../ipc/jid");
+    let jids;
+    try {
+      jids = numbers.map((n) => toJid(n.trim()));
+    } catch (err) {
+      return fail("BAD_REQUEST", err && err.message ? err.message : String(err));
+    }
+    try {
+      const results = await this.withClient(method, () => chat[method](jids));
+      return ok({ groupId, action: method, results: results ?? null });
+    } catch (err) {
+      return fail("GROUP_ACTION_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  async addGroupParticipants(groupId, numbers) {
+    return this._mutateGroupParticipants(groupId, numbers, "addParticipants");
+  }
+
+  async removeGroupParticipants(groupId, numbers) {
+    return this._mutateGroupParticipants(groupId, numbers, "removeParticipants");
+  }
+
+  async promoteGroupParticipants(groupId, numbers) {
+    return this._mutateGroupParticipants(groupId, numbers, "promoteParticipants");
+  }
+
+  async demoteGroupParticipants(groupId, numbers) {
+    return this._mutateGroupParticipants(groupId, numbers, "demoteParticipants");
+  }
+
   async getMediaInfo({ messageId }) {
     if (!messageId) return fail("BAD_REQUEST", "`messageId` is required.");
     if (this.state !== STATE.READY) return fail("NOT_READY", "WhatsApp daemon is not ready yet.");
