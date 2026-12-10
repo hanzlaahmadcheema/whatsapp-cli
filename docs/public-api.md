@@ -136,6 +136,9 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | POST | `/messages/:id/edit` | Edit one of your own sent messages (`{text}`, 1–65,000 chars) |
 | DELETE | `/messages/:id` | Delete a message (`forEveryone` in body or query, default true) |
 | POST | `/messages/:id/seen` | Mark one message seen — NOT SUPPORTED (see below) |
+| GET | `/messages?since=&chatId=&limit=50&offset=0` | Replay stored messages in timestamp order (Phase 2) |
+| GET | `/messages/:id` | One stored message, `404` when absent (Phase 2) |
+| GET | `/messages/:id/status` | Delivery state for a message sent through this daemon (Phase 2) |
 | GET | `/chats?limit=50` | Recent chats |
 | GET | `/contacts?name=` | Address book, optionally filtered |
 | GET | `/history?chatId=&limit=50` | Message history for a chat |
@@ -200,6 +203,22 @@ curl -X DELETE $BASE/messages/true_15551234567@c.us_3EB0... \
 
 # Mark ONE message seen — not supported by whatsapp-web.js 1.34.7 (see below);
 # this returns 409 NOT_SUPPORTED. Use POST /chat/seen for chat-level seen.
+
+# Replay stored messages (Phase 2) — everything received since a unix
+# timestamp, oldest first, so a restarted CRM can catch up on the outage
+# window. limit is 1–100 (default 50); offset pages through the results.
+curl "$BASE/messages?since=1765000000&limit=50" -H "x-wa-token: $KEY"
+curl "$BASE/messages?chatId=15551234567@c.us&limit=20" -H "x-wa-token: $KEY"
+
+# One stored message (404 NOT_FOUND when the id is not in the store)
+curl "$BASE/messages/false_15551234567@c.us_3EB0..." -H "x-wa-token: $KEY"
+
+# Delivery status for a message sent through this daemon (404 when the id
+# was never sent here)
+curl "$BASE/messages/true_15551234567@c.us_3EB0.../status" -H "x-wa-token: $KEY"
+# {"ok":true,"messageId":"...","to":"15551234567@c.us","status":"delivered",
+#  "sentAt":1765000000,"deliveredAt":1765000005,"readAt":null,
+#  "failedAt":null,"failedReason":null}
 
 # Live incoming messages (SSE)
 curl -N $BASE/receive -H "x-wa-token: $KEY"
@@ -282,6 +301,55 @@ quoted data is not hydrated, the fallback shape keeps the same fields with
 null out `quotedMsg.body` (`includeContent: false`), `quotedMsg.senderName`
 (`includeSenderName: false`), or `quotedMsg.mimetype`/`filename`
 (`includeMediaMetadata: false`).
+
+### Phase 2 — persistent inbound + delivery tracking
+
+The volatile in-memory ring buffer is no longer the source of truth. Every
+message event on the daemon event bus — the same stream that feeds SSE
+(`/receive`) and the webhooks — is appended to a durable store, so a CRM
+that restarts (or a daemon that restarts) can replay what it missed.
+
+**Store location and retention.** Inbound messages live in
+`.data/messages.jsonl` (one JSON object per line, one line per event,
+fsync'd on every write, deduped by WhatsApp serialized `messageId`).
+Outbound delivery state lives in `.data/delivery.json` (keyed by
+`messageId`, rewritten atomically on each transition). On daemon start an
+existing store is loaded as-is — never deleted; on first run with no store
+it starts empty. Retention defaults to 30 days / 500 MB, the same defaults
+as the media store, configurable with `WA_MESSAGES_RETENTION_DAYS` /
+`WA_MESSAGES_MAX_STORAGE_MB` (each falls back to the `WA_MEDIA_*`
+variable when unset). Records older than the retention window, and the
+oldest records when over the size budget, are pruned on load.
+
+**Replay.** `GET /messages` returns stored messages in timestamp order
+(oldest first) with the same enriched shape as the SSE/webhook event:
+`messageId, chatId, chatName, from, senderName, author, body, timestamp,
+isGroup, fromMe, hasMedia, type, quotedMsg, ack` (plus the legacy `id`
+field, equal to `messageId`). `since` is a unix timestamp in seconds
+(milliseconds are also accepted); `chatId` filters to one chat; `limit`
+is 1–100 (default 50), `offset` pages forward. A non-numeric `since`
+returns `400 BAD_REQUEST`. `GET /messages/:id` returns one stored
+message, or `404 NOT_FOUND`. The store mirrors the SSE stream, so it
+includes your own messages (flagged `fromMe: true`) as well as inbound
+ones; the webhook path's stricter filtering (no outgoing, no unmentioned
+group messages) does not apply here.
+
+**Delivery tracking.** `POST /send` and `POST /send-media` record a
+`sent` entry keyed by the returned `messageId`. Transitions come from the
+whatsapp-web.js `message_ack` event — the same event the webhook bridge
+receives as `message.ack` (the bridge excludes it from webhook delivery,
+so it is consumed here instead): ack 1 = `sent`, 2 = `delivered`,
+3 = `read`, 4 = `read` (played implies read; the status shape has no
+`playedAt`), -1 = `failed` with `failedReason` describing the ack error.
+Acks never regress a state (a late `delivered` after `read` is a no-op),
+and acks for ids never sent through this daemon are ignored.
+`GET /messages/:id/status` returns `{messageId, to, status, sentAt,
+deliveredAt, readAt, failedAt, failedReason}` (unset timestamps/reason are
+`null`), or `404 NOT_FOUND` when the id was never sent through this
+daemon. Limitation: a send that fails *before* WhatsApp assigns an id
+(e.g. `NOT_READY`, a number not on WhatsApp) has no `messageId` to key a
+status record on — its failure is reported by `POST /send` itself, with
+the reason in the error response.
 
 ### Hardening behaviour
 

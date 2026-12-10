@@ -16,6 +16,25 @@ class WhatsAppService extends EventEmitter {
     this.state = STATE.UNLINKED;
     this.lastError = null;
     this.account = null;
+    // Phase 2 — durable stores. Defaults live under `.data/`; pass
+    // `dataDir` (or ready-made `messageStore` / `deliveryStore` instances)
+    // to redirect them, e.g. in tests. Pass `persistentMessages: false`
+    // to run without persistence (in-memory behaviour only).
+    const { paths } = require("../config/paths");
+    const { PersistentMessageStore, DeliveryStore } = require("../store/message-store");
+    const dataDir = opts.dataDir || paths.dataDir;
+    this._messageStore =
+      opts.messageStore !== undefined
+        ? opts.messageStore
+        : opts.persistentMessages === false
+          ? null
+          : new PersistentMessageStore({ dataDir, env: opts.env || process.env });
+    this._deliveryStore =
+      opts.deliveryStore !== undefined
+        ? opts.deliveryStore
+        : opts.persistentMessages === false
+          ? null
+          : new DeliveryStore({ dataDir });
     this._contactCache = new ContactCache();
     this._subscribers = new Set();
     this._heartbeatTimer = setInterval(() => this._checkHeartbeat(), 30000);
@@ -105,6 +124,15 @@ class WhatsAppService extends EventEmitter {
         contactCache: this._contactCache,
         myNumber: this.account?.number,
       });
+      // Phase 2: the durable store is fed from this same event bus, not a
+      // second listener — the record stored is the exact summary that is
+      // broadcast to SSE/webhook subscribers below. A store failure must
+      // never break the live broadcast.
+      if (this._messageStore) {
+        try {
+          this._messageStore.append(summary);
+        } catch (_) {}
+      }
       this.broadcast({
         event: "message",
         ...summary,
@@ -112,6 +140,15 @@ class WhatsAppService extends EventEmitter {
     };
     client.on("message_create", forwardMsg);
     client.on("message", forwardMsg);
+    // Phase 2: delivery tracking consumes the whatsapp-web.js `message_ack`
+    // event — the same event the webhook bridge receives as `message.ack`
+    // (which the bridge excludes from webhook delivery per its strict
+    // filtering rules, so the ack is consumed here instead of in the queue).
+    client.on("message_ack", (msg, ack) => {
+      try {
+        this.handleAck(msg, ack);
+      } catch (_) {}
+    });
   }
 
   async start() {
@@ -310,10 +347,54 @@ class WhatsAppService extends EventEmitter {
       const options = quotedMessageId ? { quotedMessageId } : undefined;
       const msg = await this.withClient("send", () => client.sendMessage(to, body, options), ttl);
       if (!msg) return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
+      // Phase 2: persist outbound delivery state keyed by the returned id.
+      const sentId = (msg.id && (msg.id._serialized || msg.id)) || null;
+      if (sentId && this._deliveryStore) {
+        try {
+          this._deliveryStore.recordSent({ messageId: sentId, to });
+        } catch (_) {}
+      }
       return ok({ to, body, quotedMessageId: quotedMessageId || null, messageId: msg.id._serialized, timestamp: Date.now() });
     } catch (err) {
       return fail("SEND_FAILED", String(err && err.message ? err.message : err));
     }
+  }
+
+  // ---- Phase 2: persistent inbound + delivery tracking ----
+
+  // Consume a whatsapp-web.js `message_ack` event (msg, ack). Only ids
+  // previously sent through this daemon have a delivery record; acks for
+  // anything else (e.g. messages sent from another device) are ignored.
+  handleAck(msg, ack) {
+    if (!this._deliveryStore) return null;
+    const messageId = (msg && msg.id && (msg.id._serialized || msg.id)) || null;
+    if (!messageId) return null;
+    const at = msg && typeof msg.timestamp === "number" ? msg.timestamp : Math.floor(Date.now() / 1000);
+    return this._deliveryStore.recordAck({ messageId, ack, at });
+  }
+
+  // Mark a known outbound message failed with an explicit reason.
+  // Returns null when the id was never sent through this daemon.
+  markDeliveryFailed({ messageId, reason } = {}) {
+    if (!this._deliveryStore) return null;
+    return this._deliveryStore.recordFailed({ messageId, reason });
+  }
+
+  // Replay query over the durable inbound store (timestamp-ascending).
+  getStoredMessages({ since, chatId, limit = 50, offset = 0 } = {}) {
+    if (!this._messageStore) return { messages: [], total: 0, count: 0, limit, offset };
+    return this._messageStore.query({ since, chatId, limit, offset });
+  }
+
+  getStoredMessage(messageId) {
+    if (!this._messageStore) return null;
+    return this._messageStore.get(messageId);
+  }
+
+  // Delivery status for an id sent through this daemon, or null.
+  getDeliveryStatus(messageId) {
+    if (!this._deliveryStore) return null;
+    return this._deliveryStore.get(messageId);
   }
 
   // ---- message actions (Phase 1) ----
@@ -455,6 +536,12 @@ class WhatsAppService extends EventEmitter {
       const msg = await this.withClient("sendMedia", () => client.sendMessage(to, media, options), 60000);
       if (!msg) return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
       const messageId = (msg.id && (msg.id._serialized || msg.id)) || "(unknown)";
+      // Phase 2: persist outbound delivery state keyed by the returned id.
+      if (messageId !== "(unknown)" && this._deliveryStore) {
+        try {
+          this._deliveryStore.recordSent({ messageId, to });
+        } catch (_) {}
+      }
       return ok({
         to,
         messageId,
