@@ -8,6 +8,7 @@ const path = require("path");
 const { EventEmitter } = require("events");
 
 const { resolveQueueConfig, SendQueue } = require("../../src/daemon/send-queue");
+const { parseArgs: parseDaemonArgs } = require("../../src/daemon/index");
 const { WhatsAppService } = require("../../src/daemon/service");
 const { DaemonServer } = require("../../src/daemon/server");
 const { STATE } = require("../../src/ipc/protocol");
@@ -132,6 +133,46 @@ test("resolveQueueConfig rejects negative / non-integer pacing values", () => {
   assert.throws(() => resolveQueueConfig({ env: { WA_SEND_JITTER_MS: "1.5" } }), /WA_SEND_JITTER_MS/);
   assert.throws(() => resolveQueueConfig({ env: { WA_DAILY_CAP: "abc" } }), /WA_DAILY_CAP/);
   assert.throws(() => resolveQueueConfig({ env: { WA_QUEUE_ENABLED: "maybe" } }), /boolean/);
+});
+
+// ---- daemon entry point: WA_QUEUE_ENABLED must survive parseArgs ----
+// Regression test for the live bug reported 7 Dec 2026: starting the daemon
+// with `WA_QUEUE_ENABLED=1 node src/daemon/index.js` (no --queue flag) left
+// queueEnabled false, because parseArgs passed flags.queue = false (from
+// argv.includes("--queue")) and resolveQueueConfig treats an explicit false
+// as "flag wins", ignoring the env var. The fix passes undefined when the
+// flag is absent, so the env var wins; the explicit flag still wins over
+// the env var, and neither means OFF.
+
+test("daemon parseArgs: WA_QUEUE_ENABLED=1 with no --queue flag enables the queue", () => {
+  const args = parseDaemonArgs([], { WA_QUEUE_ENABLED: "1" });
+  assert.equal(args.queueConfig.enabled, true);
+});
+
+test("daemon parseArgs: --queue flag wins over WA_QUEUE_ENABLED=0", () => {
+  const args = parseDaemonArgs(["--queue"], { WA_QUEUE_ENABLED: "0" });
+  assert.equal(args.queueConfig.enabled, true);
+});
+
+test("daemon parseArgs: neither --queue nor WA_QUEUE_ENABLED leaves the queue off", () => {
+  const args = parseDaemonArgs([], {});
+  assert.equal(args.queueConfig.enabled, false);
+});
+
+test("daemon parseArgs: --queue with no env enables the queue", () => {
+  const args = parseDaemonArgs(["--queue"], {});
+  assert.equal(args.queueConfig.enabled, true);
+});
+
+test("daemon parseArgs: pacing env vars still flow through when no flags are given", () => {
+  const args = parseDaemonArgs([], {
+    WA_QUEUE_ENABLED: "1",
+    WA_SEND_DELAY_MS: "5000",
+    WA_DAILY_CAP: "10",
+  });
+  assert.equal(args.queueConfig.enabled, true);
+  assert.equal(args.queueConfig.delayMs, 5000);
+  assert.equal(args.queueConfig.dailyCap, 10);
 });
 
 // ---- queue: ordering + delay/jitter bounds ----
