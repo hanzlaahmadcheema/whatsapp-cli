@@ -23,6 +23,7 @@ ${pc.cyan("receive")}               Stream incoming messages (Ctrl-C to stop)
   ${pc.cyan("logout")}               Force logout / unlink the device
   ${pc.cyan("daemon")} [--host <ip>] [--port <n>]  Start the daemon, or show its state
   ${pc.cyan("token")} <show|rotate>   Manage the daemon API key (x-wa-token)
+  ${pc.cyan("keys")} <create|list|revoke|rotate>  Manage scoped API keys (read/send/admin)
   ${pc.cyan("tui")}                  Launch interactive TUI
   ${pc.cyan("mcp")}                  Start MCP (Model Context Protocol) stdio server
   ${pc.cyan("tray")}                 Manage Linux system tray manager (--foreground, --stop, --status)

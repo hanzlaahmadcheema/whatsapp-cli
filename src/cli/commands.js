@@ -470,6 +470,103 @@ async function cmdToken(parsed) {
   process.exit(2);
 }
 
+async function cmdKeys(parsed) {
+  const { ApiKeyStore, SCOPES } = require("../daemon/api-keys");
+  const store = new ApiKeyStore();
+  const sub = parsed && parsed.positional ? parsed.positional[0] : undefined;
+  const flags = (parsed && parsed.flags) || {};
+
+  if (sub === "create") {
+    const name = flags.name || flags.n;
+    const scope = flags.scope || flags.s;
+    if (!name || !scope) {
+      console.error("Usage: wa keys create --name <name> --scope read|send|admin");
+      process.exit(2);
+    }
+    try {
+      const { key, plaintext } = store.create({ name, scope });
+      console.log(pair("API key", plaintext));
+      console.log(pair("Key id", key.id));
+      console.log(pair("Name", key.name));
+      console.log(pair("Scope", key.scope));
+      console.log(
+        pc.yellow(
+          "This key is shown ONCE — it is stored only as a hash and cannot be retrieved again. " +
+            "Copy it now and store it safely."
+        )
+      );
+      console.log(pc.dim("The old key (if any) is unaffected; revoke this one with: wa keys revoke " + key.id));
+    } catch (err) {
+      console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (sub === "list") {
+    const keys = store.list();
+    if (keys.length === 0) {
+      console.log(pc.dim("No scoped API keys. The default key (WA_API_KEY / stored daemon token) is still the admin key."));
+      console.log(pc.dim("Create one with: wa keys create --name <name> --scope read|send|admin"));
+      return;
+    }
+    console.log(header(`api keys (${keys.length})`));
+    const rows = keys.map((k) => [
+      pc.cyan(k.id),
+      k.name,
+      k.scope === "admin" ? pc.red(k.scope) : k.scope === "send" ? pc.yellow(k.scope) : pc.green(k.scope),
+      k.createdAt ? k.createdAt.slice(0, 10) : pc.dim("—"),
+      k.lastUsedAt ? k.lastUsedAt.slice(0, 19).replace("T", " ") : pc.dim("never"),
+      k.revoked ? pc.red("revoked") : pc.dim("active"),
+    ]);
+    console.log(table(rows) + "\n");
+    console.log(pc.dim("Key values are never shown here — a key is printed only once, at creation or rotation."));
+    return;
+  }
+
+  if (sub === "revoke") {
+    const id = parsed.positional[1];
+    if (!id) {
+      console.error("Usage: wa keys revoke <id>");
+      process.exit(2);
+    }
+    const key = store.revoke(id);
+    if (!key) {
+      console.error(`${EMOJI.fail} ${pc.red(`No API key with id "${id}".`)}`);
+      process.exit(1);
+    }
+    console.log(`${EMOJI.ok} ${pc.green("Revoked key")} ${pc.cyan(key.id)} (${key.name}, ${key.scope}). It stops working immediately.`);
+    return;
+  }
+
+  if (sub === "rotate") {
+    const id = parsed.positional[1];
+    if (!id) {
+      console.error("Usage: wa keys rotate <id>");
+      process.exit(2);
+    }
+    try {
+      const { key, plaintext } = store.rotate(id);
+      console.log(pair("New API key", plaintext));
+      console.log(pair("Key id", key.id));
+      console.log(pair("Name", key.name));
+      console.log(pair("Scope", key.scope));
+      console.log(pc.yellow("The old key stops working immediately — no restart needed. This is the only time the new key is shown."));
+    } catch (err) {
+      console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  console.log("Usage: wa keys <create|list|revoke|rotate>");
+  console.log("  create --name <name> --scope read|send|admin  Create a scoped key (printed once)");
+  console.log("  list                                            List keys (never shows key values)");
+  console.log("  revoke <id>                                     Revoke a key immediately");
+  console.log("  rotate <id>                                     Replace a key (old one stops working at once)");
+  process.exit(2);
+}
+
 async function cmdTui() {
   const { runTui } = require("../tui");
   await runTui();
@@ -950,6 +1047,7 @@ const handlers = {
   logout: cmdLogout,
   daemon: cmdDaemon,
   token: cmdToken,
+  keys: cmdKeys,
   tui: cmdTui,
   mcp: cmdMcp,
   "send-image": cmdSendImage,

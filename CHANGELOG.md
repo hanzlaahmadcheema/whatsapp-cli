@@ -22,6 +22,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`WA_CORS_ORIGINS`, denied by default).
   - `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and
     `Caddyfile.example` (reverse proxy with automatic HTTPS).
+- **Scoped API keys (Phase 4)** (`docs/public-api.md`):
+  - `wa keys create --name <name> --scope read|send|admin` (plaintext
+    printed once), `wa keys list` (never shows key values),
+    `wa keys revoke <id>`, `wa keys rotate <id>` (old key dies
+    immediately); same operations over REST as `GET/POST /keys`,
+    `POST /keys/:id/revoke`, `POST /keys/:id/rotate` (admin only).
+  - Keys stored server-side in `.data/api-keys.json` (mode `0600`) as
+    SHA-256 hashes only; `WA_API_KEY` / the stored daemon token remains
+    the default admin key, and is the only key when no keys file exists.
+  - Scope enforced in middleware on every route: `read` (GET
+    `/health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages`,
+    `/media/*` read, `/queue` read, `/search`, `POST /media/download`),
+    `send` (read plus `POST /send`, `/send-media`, `/chat/seen`,
+    `/messages/:id/react|edit|seen`, `/queue/*`), `admin` (everything,
+    plus key management, `/logout`, `/reconnect`, `/suspend`, `/resume`,
+    `/webhooks/*`, `/media/clean`). Wrong scope is `403 FORBIDDEN_SCOPE`.
+  - Per-key rate limiting: `WA_RATE_LIMIT_PER_MIN` (60) also applied per
+    key id across IPs, on top of the per-IP+key floor; `429 RATE_LIMITED`.
 
 ## [1.1.0] - 2026-10-30
 

@@ -14,6 +14,8 @@ const {
   corsHeadersFor,
   validateTlsConfig,
 } = require("./public-api");
+// Phase 4 — scoped API keys: server-side store, scope map, enforcement.
+const { ApiKeyStore, requiredScope, scopeAllows } = require("./api-keys");
 
 class DaemonServer {
   constructor({
@@ -27,6 +29,9 @@ class DaemonServer {
     rateLimitPerMin = PUBLIC_DEFAULTS.rateLimitPerMin,
     bodyLimitBytes = PUBLIC_DEFAULTS.bodyLimitBytes,
     corsOrigins = PUBLIC_DEFAULTS.corsOrigins,
+    // Phase 4 — injectable for tests; default is the on-disk store at
+    // .data/api-keys.json (created lazily on first key creation).
+    apiKeyStore = null,
   } = {}) {
     this.service = service;
     this.host = host;
@@ -44,6 +49,12 @@ class DaemonServer {
     validateTlsConfig({ tlsCert, tlsKey });
     this.rateLimiter = new RateLimiter(rateLimitPerMin);
     this.rateLimitPerMin = rateLimitPerMin;
+    // Phase 4 — per-key limiter: one bucket per key id, shared across
+    // IPs, on top of the per-IP+key global limiter above. Both default
+    // to WA_RATE_LIMIT_PER_MIN (60). The default (WA_API_KEY / stored
+    // token) key uses id "default".
+    this.keyRateLimiter = new RateLimiter(rateLimitPerMin);
+    this.apiKeyStore = apiKeyStore || new ApiKeyStore();
     this.bodyLimitBytes = bodyLimitBytes;
     this.corsOrigins = Array.isArray(corsOrigins) ? corsOrigins : [];
   }
@@ -153,12 +164,38 @@ class DaemonServer {
       for (const [name, value] of Object.entries(corsHeaders)) res.setHeader(name, value);
     }
 
-    // 3. Auth, then routing.
-    if (!this.authorize(req)) {
+    // 3. Auth, then per-key rate limiting, then scope enforcement.
+    // Missing/invalid key -> 401 UNAUTHORIZED (unchanged); a valid key
+    // without the scope for this route -> 403 FORBIDDEN_SCOPE.
+    const auth = this.authenticate(req);
+    if (!auth) {
       return this.json(res, 401, fail("UNAUTHORIZED", "Missing or invalid token"));
     }
     const { pathname } = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     const method = req.method;
+    const keyRate = this.keyRateLimiter.check(`key:${auth.keyId}`);
+    if (!keyRate.allowed) {
+      res.setHeader("retry-after", String(keyRate.retryAfterSec));
+      return this.json(
+        res,
+        429,
+        fail(
+          "RATE_LIMITED",
+          `Rate limit exceeded: ${this.rateLimitPerMin} requests per minute per API key. Retry in ${keyRate.retryAfterSec}s.`
+        )
+      );
+    }
+    const needed = requiredScope(method, pathname);
+    if (needed && !scopeAllows(auth.scope, needed)) {
+      return this.json(
+        res,
+        403,
+        fail(
+          "FORBIDDEN_SCOPE",
+          `This API key has scope "${auth.scope}" but ${method} ${pathname} requires "${needed}".`
+        )
+      );
+    }
 
     if (pathname === ROUTES.HEALTH && method === "GET") {
       return this.json(res, 200, ok({ state: this.service.state }));
@@ -229,6 +266,22 @@ class DaemonServer {
     }
     if (pathname === ROUTES.RESUME && method === "POST") {
       return this.handleResume(res);
+    }
+
+    // Phase 4 — scoped API key management (admin only; the scope check
+    // above already rejected non-admin keys). POST /keys returns the
+    // plaintext key exactly once; it is never stored or shown again.
+    if (pathname === ROUTES.KEYS && method === "GET") {
+      return this.handleKeysList(res);
+    }
+    if (pathname === ROUTES.KEYS && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleKeysCreate(res, body));
+    }
+    const keyAction = pathname.match(/^\/keys\/([^/]+)\/(revoke|rotate)$/);
+    if (keyAction && method === "POST") {
+      const keyId = decodeURIComponent(keyAction[1]);
+      if (keyAction[2] === "revoke") return this.handleKeysRevoke(res, keyId);
+      return this.handleKeysRotate(res, keyId);
     }
 
     // Phase 3 — send queue: GET /queue, GET /queue/:id,
@@ -335,18 +388,62 @@ class DaemonServer {
     return null;
   }
 
-  authorize(req) {
-    if (req.headers[TOKEN_HEADER] === this.token) {
-      return true;
+  // Phase 4 — resolve the presented key to { scope, keyId } or null.
+  // The daemon token (WA_API_KEY, or the auto-generated stored token)
+  // is the default admin key (id "default") for backwards compatibility.
+  // Any other key is looked up in the scoped-key store by SHA-256 hash;
+  // a revoked key is rejected exactly like an unknown one (401).
+  // A successful scoped-key auth also refreshes its lastUsedAt
+  // (throttled inside the store, at most one file write per minute).
+  authenticate(req) {
+    const presented = this.requestToken(req);
+    if (!presented) return null;
+    if (presented === this.token) {
+      return { scope: "admin", keyId: "default" };
     }
-    const auth = req.headers["authorization"];
-    if (typeof auth === "string") {
-      const match = auth.match(/^Bearer\s+(.+)$/i);
-      if (match && match[1].trim() === this.token) {
-        return true;
+    const record = this.apiKeyStore.findByPlaintext(presented);
+    if (!record || record.revoked) return null;
+    this.apiKeyStore.touch(record.id);
+    return { scope: record.scope, keyId: record.id };
+  }
+
+  // Phase 4 — scoped API key management handlers (admin only).
+  handleKeysList(res) {
+    const keys = this.apiKeyStore.list();
+    return this.json(res, 200, ok({ count: keys.length, keys }));
+  }
+
+  handleKeysCreate(res, body) {
+    const { name, scope } = body || {};
+    try {
+      const { key, plaintext } = this.apiKeyStore.create({ name, scope });
+      return this.json(res, 201, ok({ key, plaintext }));
+    } catch (err) {
+      const code = String((err && err.message) || "").includes("Invalid scope")
+        ? "INVALID_SCOPE"
+        : "BAD_REQUEST";
+      return this.json(res, 400, fail(code, err.message));
+    }
+  }
+
+  handleKeysRevoke(res, keyId) {
+    const key = this.apiKeyStore.revoke(keyId);
+    if (!key) {
+      return this.json(res, 404, fail("NOT_FOUND", `No API key with id "${keyId}".`));
+    }
+    return this.json(res, 200, ok({ key }));
+  }
+
+  handleKeysRotate(res, keyId) {
+    try {
+      const result = this.apiKeyStore.rotate(keyId);
+      if (!result) {
+        return this.json(res, 404, fail("NOT_FOUND", `No API key with id "${keyId}".`));
       }
+      return this.json(res, 200, ok({ key: result.key, plaintext: result.plaintext }));
+    } catch (err) {
+      return this.json(res, 409, fail("KEY_REVOKED", err.message));
     }
-    return false;
   }
 
   statusPayload() {

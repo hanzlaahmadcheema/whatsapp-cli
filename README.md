@@ -154,6 +154,7 @@ wa tui                                       # launch interactive terminal UI
 | `wa daemon [--host <ip>] [--port <n>]` | Start the daemon in the foreground (or show its state with no flags) |
 | `wa daemon --queue [--send-delay-ms <n>] [--daily-cap <n>]` | Start the daemon with the Phase 3 send queue (paced, anti-ban bulk sending) |
 | `wa token <show\|rotate>` | Show the daemon API key, or rotate it (restart the daemon to apply) |
+| `wa keys <create\|list\|revoke\|rotate>` | Manage scoped API keys — `read`, `send`, or `admin` (Phase 4); plaintext printed once |
 | `wa stop` | Gracefully shut down the running background daemon |
 | `wa restart` | Restart the background daemon process |
 | `wa logout` | Force logout and unlink local session credentials |
@@ -187,6 +188,7 @@ exactly as before. Messages are durably stored under `.data/messages.jsonl`,
 so a restarted client can replay missed messages with
 `GET /messages?since=<unix-seconds>` and check outbound delivery with
 `GET /messages/:id/status`.\n\nPhase 3 adds an opt-in send queue (`wa daemon --queue`, or\n`WA_QUEUE_ENABLED=1`): `POST /send` / `POST /send-media` enqueue and\nanswer `{ok, queued: true, queueId, to, status: "queued", position}`, and\na worker drains the queue one message at a time with a configurable delay\n+ jitter (`WA_SEND_DELAY_MS` 2000, `WA_SEND_JITTER_MS` 1000), a\nper-contact cooldown (`WA_PER_CONTACT_COOLDOWN_MS` 30000) and an optional\ndaily cap (`WA_DAILY_CAP`, 0 = unlimited, 429 `DAILY_CAP_REACHED` past\nit). Queue endpoints: `GET /queue`, `GET /queue/:id`,\n`POST /queue/:id/cancel`, `POST /queue/retry-failed` (failed sends retry\nwith exponential backoff, max 3 attempts). Session health is pushed, not\npolled: `session.disconnected`, `session.qr_required`,\n`session.reconnected` and `session.auth_failure` events go to SSE and to\nsubscribed webhook endpoints, each with `{state, lastError, timestamp,\naccount}`; `GET /status` also gains `lastDisconnectAt`, `lastQrAt` and\n`queueEnabled`.
+Phase 4 adds scoped API keys (`wa keys create --name <name> --scope read|send|admin`, or `POST /keys`): a `read` key can only read, a `send` key can read and send, an `admin` key can do everything (the default `WA_API_KEY` / stored token stays full admin). Keys are stored server-side in `.data/api-keys.json` (mode `0600`) as SHA-256 hashes only — the plaintext is printed once at creation or rotation and never again. Wrong scope answers `403 FORBIDDEN_SCOPE`; a revoked key answers `401`. `WA_RATE_LIMIT_PER_MIN` (60) is also applied per key id, shared across IPs, on top of the per-IP+key floor. Keys are bearer credentials: use HTTPS (TLS or Caddy) in public mode, never plain HTTP.
 
 ---
 
