@@ -62,6 +62,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     be bound to a session (`wa keys create … --session <name>`,
     `POST /keys` with a `session` field) and then only work on it.
     Still one phone number per daemon process.
+- **Buttons/lists emulation, polls, profile, typing (Phase 7)**
+  (`docs/public-api.md`):
+  - `POST /send` accepts `options` (`{title?, buttons: [{id, label}]}`
+    1–3, or `{title?, list: [{id, title, description?}]}` 1–10) and
+    sends a numbered text message; a reply of `1`, `2`, … (or the label
+    text) in that chat within the option window (10 min,
+    `WA_INTERACTIVE_TIMEOUT_MS`) is normalised to an
+    `interactive_reply` event (`{optionId, label, originalMessageId}`)
+    on SSE and webhooks, and stored with `interactiveReply` in
+    `.data/messages.jsonl`. Malformed options are `400 INVALID_OPTIONS`.
+  - Native buttons/lists are NOT used: whatsapp-web.js 1.34.7 marks its
+    `Buttons`/`List` support deprecated — WhatsApp removed interactive
+    messages from WhatsApp Web for regular accounts — so the emulation
+    is text the user answers by typing (no tappable buttons, free text
+    always possible).
+  - `POST /send-poll` (`{to, question, options: [2–12], allowMultiple?}`)
+    sends a native poll (whatsapp-web.js `Poll`); poll votes are not
+    surfaced by the daemon. `GET /profile` (`{number, name, about}`) and
+    `POST /profile` (`{name?, about?}`) read/update the linked account
+    (`setDisplayName`/`setStatus`). `POST /chat/:id/typing`
+    (`{typing}`) and `POST /chat/:id/recording` drive the native chat
+    state (no-op `200` when the client lacks the method).
 
 ## [1.1.0] - 2026-10-30
 

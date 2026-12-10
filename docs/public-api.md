@@ -60,6 +60,7 @@ port, auto-generated token.
 | Extra random delay (0–jitter) | `--send-jitter-ms` | `WA_SEND_JITTER_MS` | `1000` |
 | Per-contact cooldown | `--per-contact-cooldown-ms` | `WA_PER_CONTACT_COOLDOWN_MS` | `30000` |
 | Daily send cap (0 = unlimited) | `--daily-cap` | `WA_DAILY_CAP` | `0` |
+| Interactive option window | — | `WA_INTERACTIVE_TIMEOUT_MS` | `600000` (10 min) |
 
 Flags beat env vars, env vars beat defaults. The queue settings are
 explained in the Phase 3 section below.
@@ -140,7 +141,12 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | GET | `/health` | read | Liveness probe (`{ ok, state }`) |
 | GET | `/status` | read | Daemon state, linked account, versions |
 | GET | `/login` | admin | SSE stream of QR / login events |
-| POST | `/send` | send | Send a text message (optional `quotedMessageId` for a quote-reply) |
+| POST | `/send` | send | Send a text message (optional `quotedMessageId` for a quote-reply; optional `options` for emulated buttons/lists, Phase 7) |
+| POST | `/send-poll` | send | Send a native poll (`{to, question, options: [2–12], allowMultiple?}`) (Phase 7) |
+| GET | `/profile` | read | The linked account's profile (`{number, name, about}`) (Phase 7) |
+| POST | `/profile` | send | Update the display name and/or about text (`{name?, about?}`) (Phase 7) |
+| POST | `/chat/:id/typing` | send | Show / clear typing in a chat (`{typing: true\|false}`) (Phase 7) |
+| POST | `/chat/:id/recording` | send | Show recording (voice-note) state in a chat (Phase 7) |
 | POST | `/send-media` | send | Send an image/document (base64 payload; not subject to the 1 MB JSON cap) |
 | POST | `/send-audio` | send | Send an audio file as audio (base64 payload; audio ≤ 16 MB) (Phase 6) |
 | POST | `/send-voice-note` | send | Send an audio file as a voice note, opus/ogg preferred (Phase 6) |
@@ -317,6 +323,42 @@ curl "$BASE/search?query=invoice&scope=messages&limit=20&offset=0" -H "x-wa-toke
 curl "$BASE/search?query=Alice&scope=contacts" -H "x-wa-token: $KEY"
 curl "$BASE/contacts?name=Ali" -H "x-wa-token: $KEY"
 curl "$BASE/chats?limit=20" -H "x-wa-token: $KEY"
+
+# Emulated buttons (Phase 7): the daemon sends a numbered text message;
+# a reply of "1", "2" or "3" (or the label text) in that chat within the
+# option window arrives as an interactive_reply event (see the Phase 7
+# section below). 1–3 buttons, or a list of 1–10 rows instead.
+curl -X POST $BASE/send \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "message": "When works for you?", "options": {"title": "Pick a time", "buttons": [{"id": "morning", "label": "Morning"}, {"id": "afternoon", "label": "Afternoon"}, {"id": "evening", "label": "Evening"}]}}'
+# {"ok":true,"to":"...","messageId":"...","timestamp":...,"interactive":true,
+#  "options":{"kind":"buttons","title":"Pick a time","items":[{"id":"morning","label":"Morning"}, ...]}}
+curl -X POST $BASE/send \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "message": "Pick one:", "options": {"title": "Choose a plan", "list": [{"id": "basic", "title": "Basic", "description": "Free forever"}, {"id": "pro", "title": "Pro", "description": "$9 a month"}]}}'
+
+# Send a native poll (Phase 7): 2–12 options, optional allowMultiple.
+curl -X POST $BASE/send-poll \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "question": "Lunch?", "options": ["Pizza", "Sushi"], "allowMultiple": false}'
+# {"ok":true,"to":"...","messageId":"...","timestamp":...,"question":"Lunch?","options":["Pizza","Sushi"],"allowMultiple":false}
+
+# Profile (Phase 7): read the linked account, update name and/or about.
+curl "$BASE/profile" -H "x-wa-token: $KEY"
+# {"ok":true,"number":"15551234567","name":"Hanzla","about":"Available for work"}
+curl -X POST $BASE/profile \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"about": "Out for lunch"}'
+
+# Typing / recording state (Phase 7): :id is the URL-encoded chat JID.
+# Typing lasts ~25 s on WhatsApp's side unless cleared sooner.
+curl -X POST "$BASE/chat/15551234567%40c.us/typing" \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"typing": true}'
+curl -X POST "$BASE/chat/15551234567%40c.us/typing" \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"typing": false}'
+curl -X POST "$BASE/chat/15551234567%40c.us/recording" -H "x-wa-token: $KEY"
 ```
 
 ### Message actions — error codes and limits
@@ -324,6 +366,7 @@ curl "$BASE/chats?limit=20" -H "x-wa-token: $KEY"
 | Error code | HTTP | When |
 | --- | --- | --- |
 | `INVALID_QUOTED_MESSAGE` | 400 | `quotedMessageId` is malformed or does not resolve to a message. Nothing is sent — the daemon never falls back to a plain message. |
+| `INVALID_OPTIONS` | 400 | `options` on `POST /send` is malformed: both `buttons` and `list`, neither, wrong count (buttons 1–3, list rows 1–10), missing/duplicate/over-long id, or missing/over-long label/title/description. Nothing is sent. |
 | `INVALID_REACTION` | 400 | `emoji` is not a single emoji (plain text, two emoji, trailing space). |
 | `BAD_REQUEST` | 400 | Missing `to`/`message`, missing `emoji`, or `text` empty / over 65,000 chars. |
 | `NOT_FOUND` | 404 | The `:id` in `/messages/:id/...` does not resolve to a message. |
@@ -568,8 +611,8 @@ route is in the API reference table above.
 
 | Scope | May do |
 | --- | --- |
-| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/recent`, `/media/stats`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download`, `GET /groups`, `/groups/:id`, `/groups/:id/participants` (Phase 6) |
-| `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/send-audio`, `/send-voice-note` (Phase 6), `/chat/seen`, `/chat/archive`, `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed`, `POST /groups/:id/add`, `/remove`, `/promote`, `/demote` (Phase 6) |
+| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/recent`, `/media/stats`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download`, `GET /groups`, `/groups/:id`, `/groups/:id/participants` (Phase 6), `GET /profile` (Phase 7) |
+| `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/send-audio`, `/send-voice-note` (Phase 6), `/send-poll` (Phase 7), `/chat/seen`, `/chat/archive`, `/chat/:id/typing`, `/chat/:id/recording` (Phase 7), `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed`, `POST /groups/:id/add`, `/remove`, `/promote`, `/demote` (Phase 6), `POST /profile` (Phase 7) |
 | `admin` | Everything, plus key management (`/keys/*`), `/logout`, `/reconnect`, `/suspend`, `/resume`, `/webhooks/*`, `POST /media/clean`, `GET /login` (SSE QR stream) |
 
 A key with too little scope gets `403 FORBIDDEN_SCOPE`; a missing or
@@ -851,6 +894,131 @@ reference table: `/send-media` (`send`), `/media/info`, `/media/recent`,
 `/media/stats` (`read`), `POST /media/download` (`read` — it only reads
 a stored attachment), and `/media/clean` (`admin` only — a `read` or
 `send` key gets `403 FORBIDDEN_SCOPE`).
+
+### Phase 7 — buttons/lists emulation, polls, profile, typing
+
+The last interactive gaps, covered by emulation where WhatsApp Web has
+no native equivalent — and natively where it does.
+
+**Buttons/lists emulation.** WhatsApp removed interactive messages
+from WhatsApp Web for regular accounts, so there are no native buttons
+to send. (Verified against whatsapp-web.js 1.34.7: the library still
+ships `Buttons` and `List` structures and `sendMessage` accepts them,
+but it logs "Buttons are now deprecated" / "Lists are now deprecated"
+on every send — they are not delivered as tappable buttons.) The daemon
+therefore emulates them with numbered text. `POST /send` accepts an
+optional `options`:
+
+```json
+{"to": "15551234567@c.us", "message": "When works for you?",
+ "options": {"title": "Pick a time", "buttons": [
+   {"id": "morning", "label": "Morning"},
+   {"id": "afternoon", "label": "Afternoon"},
+   {"id": "evening", "label": "Evening"}]}}
+```
+
+or a list instead of buttons (never both):
+
+```json
+{"options": {"title": "Choose a plan", "list": [
+  {"id": "basic", "title": "Basic", "description": "Free forever"},
+  {"id": "pro", "title": "Pro", "description": "$9 a month"}]}}
+```
+
+Rules: `buttons` 1–3 entries, `list` 1–10 rows; `title` is optional
+(max 200 chars); every entry needs a unique non-empty `id` (max 64
+chars); button `label` / list `title` max 100 chars, list
+`description` optional, max 200 chars. A malformed `options` is `400
+INVALID_OPTIONS` and nothing is sent. The daemon sends one text
+message — title, prompt, then `1. Morning`, `2. Afternoon`, … plus a
+`Reply with a number (1–3).` hint — and answers the usual `/send`
+shape with `interactive: true` and the normalised `options`
+(`{kind, title, items}`). It works with `quotedMessageId`, and in
+queue mode (Phase 3) the options travel on the queue item and are
+formatted and registered when the worker drains it.
+
+**The reply.** An inbound reply of `1`, `2`, … (or the label text,
+case-insensitive, e.g. `Morning`) in that chat within the option
+window is normalised to an `interactive_reply` event:
+
+```json
+{"event": "interactive_reply", "messageId": "false_15551234567@c.us_3EB0...",
+ "chatId": "15551234567@c.us", "chatName": "Alice", "from": "15551234567@c.us",
+ "senderName": "Alice", "body": "2", "timestamp": 1765000000,
+ "optionId": "afternoon", "label": "Afternoon",
+ "originalMessageId": "true_15551234567@c.us_3EB0..."}
+```
+
+The event carries the full message summary fields plus `optionId`,
+`label` and `originalMessageId` (the sent options message's id). It is
+broadcast on the SSE streams (`/receive`, `/login`) and, for endpoints
+subscribed to `interactive_reply` (or `*`), as a webhook event of the
+same name, subject to the same incoming-message eligibility as
+`message.received` (outgoing never matches; group replies need the
+account to be mentioned, as for any group message). The raw reply is
+still a message: it is also broadcast and stored as a `message` /
+`message.received` event, and its stored record (replayable via
+`GET /messages`) carries `interactiveReply: {optionId, label,
+originalMessageId}` alongside the raw body.
+
+**Option window.** Pending options live in memory, one entry per chat:
+a newer options message in the same chat replaces the older one, and a
+match consumes the entry (one-shot — the window closes once the user
+has picked). The window is 10 minutes by default, configurable with
+`WA_INTERACTIVE_TIMEOUT_MS` (milliseconds). Free text, `0`, and numbers
+past the last option are not option replies — the message stays an
+ordinary message and the entry stays live. Own messages never match.
+Pending options do not survive a daemon restart (like the send queue):
+after a restart the user replying `2` to an old options message gets
+no `interactive_reply` event.
+
+**Limits (read before promising buttons to a CRM user).** These are not
+native buttons: the user sees numbered text and must type a number or
+the label — there is nothing to tap, and the user can always type free
+text instead (which arrives as an ordinary message). The daemon cannot
+stop the user replying outside the window, replying twice (only the
+first pick matches), or answering an older options message after a
+newer one replaced it. If WhatsApp ever restores native interactive
+messages to WhatsApp Web, the emulation stays the default — native
+delivery would need re-verification first.
+
+**Polls (native).** `POST /send-poll {to, question, options: [2–12
+strings], allowMultiple?}` sends a real WhatsApp poll via
+whatsapp-web.js 1.34.7's native `Poll` (`sendMessage` with a `Poll`
+object) — no `409 NOT_SUPPORTED` path is needed for the pinned
+library. Question max 255 chars, each option max 100 chars,
+`allowMultiple` defaults to `false`. Answers the usual send shape plus
+`question`, `options` and `allowMultiple`, and delivery tracking
+(Phase 2) applies. Poll votes are not surfaced by the daemon in this
+phase — whatsapp-web.js fires them as a `vote_update` event, which the
+daemon does not listen for, so a vote produces no SSE/webhook event and
+no stored message. Validation failures are `400
+BAD_REQUEST`; a daemon that is not `ready` is `409 NOT_READY`.
+
+**Profile.** `GET /profile` returns `{number, name, about}` for the
+linked account — number and display name (pushname) from the session,
+`about` (status text) from the account's own contact; when WhatsApp
+does not return the about text it is `null`, not an error. `POST
+/profile {name?, about?}` updates the display name
+(`Client.setDisplayName`) and/or the about text (`Client.setStatus`),
+both natively supported by whatsapp-web.js 1.34.7, and returns the
+fresh profile. At least one field is required (`400 BAD_REQUEST`
+otherwise); `name` max 100 chars, `about` max 139 chars (WhatsApp's
+status limit). If WhatsApp refuses the name change for the session,
+the answer is `409 NOT_SUPPORTED` and nothing is updated. `GET
+/profile` is `read`-scoped; `POST /profile` is `send`-scoped.
+
+**Typing / recording.** `POST /chat/:id/typing {typing: true|false}`
+and `POST /chat/:id/recording` drive the chat state via the native
+`Chat.sendStateTyping` / `sendStateRecording` / `clearState` methods
+of whatsapp-web.js 1.34.7 (`:id` is the URL-encoded chat JID). Each
+state lasts ~25 seconds on WhatsApp's side unless cleared sooner;
+`typing: false` clears it immediately. Both are `send`-scoped. An
+unknown chat is `404 NOT_FOUND`; a non-boolean `typing` is `400
+BAD_REQUEST`. If the chat object does not expose the state method
+(older client), the call is a no-op that still answers `200` with the
+state `false` (`{ok, typing: false, supported: false}`) — never a
+409 — per the Phase 7 spec.
 
 ### Hardening behaviour
 

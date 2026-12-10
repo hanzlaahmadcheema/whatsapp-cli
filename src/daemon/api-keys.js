@@ -241,7 +241,8 @@ function requiredScope(method, pathname) {
   // GET /health, /status, /chats, /contacts, /history, /messages,
   // /messages/:id, /messages/:id/status, /search, /queue, /queue/:id,
   // /media/info, /media/recent, /media/stats, /receive,
-  // /groups, /groups/:id, /groups/:id/participants (Phase 6)
+  // /groups, /groups/:id, /groups/:id/participants (Phase 6),
+  // /profile (Phase 7)
   if (method === "GET") {
     if (
       pathname === "/health" ||
@@ -256,7 +257,8 @@ function requiredScope(method, pathname) {
       pathname === "/groups" ||
       pathname === "/media/info" ||
       pathname === "/media/recent" ||
-      pathname === "/media/stats"
+      pathname === "/media/stats" ||
+      pathname === "/profile"
     ) {
       return "read";
     }
@@ -279,6 +281,16 @@ function requiredScope(method, pathname) {
     if (pathname === "/send" || pathname === "/send-media") return "send";
     // Phase 6 — audio / voice-note sends, and group membership changes.
     if (pathname === "/send-audio" || pathname === "/send-voice-note") return "send";
+    // Phase 7 — polls, profile updates, typing/recording state.
+    if (pathname === "/send-poll") return "send";
+    if (pathname === "/profile") return "send";
+    if (
+      parts[0] === "chat" &&
+      parts.length === 3 &&
+      (parts[2] === "typing" || parts[2] === "recording")
+    ) {
+      return "send"; // POST /chat/:id/typing, POST /chat/:id/recording
+    }
     if (
       parts[0] === "groups" &&
       parts.length === 3 &&

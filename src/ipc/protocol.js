@@ -31,6 +31,11 @@ const ROUTES = Object.freeze({
   SEND_AUDIO: "/send-audio",
   SEND_VOICE_NOTE: "/send-voice-note",
   GROUPS: "/groups",
+  // Phase 7 — polls, profile, typing/recording. The chat typing routes
+  // live under /chat/:id/typing and /chat/:id/recording (path id, like
+  // /groups/:id and /messages/:id).
+  SEND_POLL: "/send-poll",
+  PROFILE: "/profile",
   MEDIA_INFO: "/media/info",
   MEDIA_DOWNLOAD: "/media/download",
   RECENT_MEDIA: "/media/recent",

@@ -121,9 +121,25 @@ class WhatsAppService extends EventEmitter {
               sendFn: (item) =>
                 item.kind === "media"
                   ? this._sendMediaDirect({ to: item.to, media: item.media, options: item.options })
-                  : this._sendDirect({ to: item.to, body: item.body, quotedMessageId: item.quotedMessageId }),
+                  : this._sendDirect({ to: item.to, body: item.body, quotedMessageId: item.quotedMessageId, options: item.options }),
             })
           : null;
+    // Phase 7 — pending interactive options (buttons/lists emulation):
+    // one live entry per chat, expiring after the configured window
+    // (default 10 minutes, WA_INTERACTIVE_TIMEOUT_MS). A ready-made
+    // store may be injected (tests); otherwise one is built here.
+    // In-memory only, like the send queue: pending options do not
+    // survive a daemon restart.
+    const {
+      resolveInteractiveConfig,
+      PendingOptionsStore,
+    } = require("../interactive");
+    this._interactiveConfig =
+      opts.interactiveConfig || resolveInteractiveConfig({ env: opts.env || process.env });
+    this._interactiveOptions =
+      opts.interactiveOptions !== undefined
+        ? opts.interactiveOptions
+        : new PendingOptionsStore({ timeoutMs: this._interactiveConfig.timeoutMs });
     // Forward raw client-level events the CLI cares about (QR, auth, message)
     // over SSE. The sub-controller also emits "state" so only wire one path.
     const client = this.controller.client;
@@ -179,19 +195,53 @@ class WhatsAppService extends EventEmitter {
         contactCache: this._contactCache,
         myNumber: this.account?.number,
       });
+      // Phase 7 — buttons/lists emulation: an inbound (never own) reply
+      // of "1", "2", … (or the label text) in a chat with live pending
+      // options is normalised to an `interactive_reply` event. The raw
+      // reply is still a message — it is stored and broadcast as one,
+      // with `interactiveReply` attached — and the normalised event is
+      // broadcast alongside it, so SSE and webhook subscribers get both.
+      // A match consumes the pending entry (one-shot); free text and
+      // out-of-range numbers leave the entry live and the message plain.
+      let interactiveReply = null;
+      if (
+        summary &&
+        !summary.fromMe &&
+        typeof summary.body === "string" &&
+        this._interactiveOptions
+      ) {
+        try {
+          interactiveReply = this._interactiveOptions.match(summary.chatId, summary.body);
+        } catch (_) {
+          interactiveReply = null;
+        }
+      }
+      const storedSummary = interactiveReply
+        ? { ...summary, interactiveReply }
+        : summary;
       // Phase 2: the durable store is fed from this same event bus, not a
       // second listener — the record stored is the exact summary that is
       // broadcast to SSE/webhook subscribers below. A store failure must
       // never break the live broadcast.
       if (this._messageStore) {
         try {
-          this._messageStore.append(summary);
+          this._messageStore.append(storedSummary);
         } catch (_) {}
       }
       this.broadcast({
         event: "message",
         ...summary,
       });
+      if (interactiveReply) {
+        this.broadcast({
+          event: "interactive_reply",
+          ...summary,
+          messageId: summary.id,
+          optionId: interactiveReply.optionId,
+          label: interactiveReply.label,
+          originalMessageId: interactiveReply.originalMessageId,
+        });
+      }
     };
     client.on("message_create", forwardMsg);
     client.on("message", forwardMsg);
@@ -417,7 +467,10 @@ class WhatsAppService extends EventEmitter {
   // A quoted id is validated up front when the session is ready, so a bad
   // quote still fails fast with 400 instead of burning retries in the
   // worker; when the session is down the worker validates at drain time.
-  async _enqueueText({ to, body, quotedMessageId }) {
+  // Phase 7: `options` (buttons/lists emulation) is carried on the queue
+  // item untouched; formatting and pending-option registration happen in
+  // _sendDirect at drain time, when the messageId is known.
+  async _enqueueText({ to, body, quotedMessageId, options }) {
     if (!to || !body) {
       return fail("BAD_REQUEST", "`to` and `message` are required");
     }
@@ -425,7 +478,7 @@ class WhatsAppService extends EventEmitter {
       const invalid = await this._validateQuotedMessageId(quotedMessageId);
       if (invalid) return invalid;
     }
-    const result = this._sendQueue.enqueue({ to, kind: "text", body, quotedMessageId });
+    const result = this._sendQueue.enqueue({ to, kind: "text", body, quotedMessageId, options });
     if (!result.ok) return fail(result.code, result.message);
     return ok({
       queued: true,
@@ -479,15 +532,31 @@ class WhatsAppService extends EventEmitter {
     return null;
   }
 
-  async send({ to, body, quotedMessageId, ttl = 60000 }) {
+  async send({ to, body, quotedMessageId, options, ttl = 60000 }) {
+    // Phase 7: `options` (buttons/lists emulation) is validated here,
+    // up front, so a malformed options value fails fast with 400 in
+    // both the direct and the queued path — never after queueing.
+    let validatedOptions = null;
+    if (options !== undefined && options !== null) {
+      const { validateOptions } = require("../interactive");
+      const checked = validateOptions(options);
+      if (!checked.ok) return fail(checked.code, checked.message);
+      validatedOptions = checked.options;
+    }
     // Phase 3: queue mode enqueues instead of sending immediately.
-    if (this._sendQueue) return this._enqueueText({ to, body, quotedMessageId });
-    return this._sendDirect({ to, body, quotedMessageId, ttl });
+    if (this._sendQueue) {
+      return this._enqueueText({ to, body, quotedMessageId, options: validatedOptions });
+    }
+    return this._sendDirect({ to, body, quotedMessageId, options: validatedOptions, ttl });
   }
 
   // The direct (synchronous) send path: what POST /send did before
   // Phase 3, and what the queue worker calls for each drained item.
-  async _sendDirect({ to, body, quotedMessageId, ttl = 60000 }) {
+  // Phase 7: when validated `options` are present, the numbered text is
+  // formatted here and the pending options are registered under the
+  // destination chat's JID once the send succeeds, keyed by the
+  // returned messageId (so a reply can be matched to this message).
+  async _sendDirect({ to, body, quotedMessageId, options, ttl = 60000 }) {
     if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
     const client = this.client;
     if (!client || typeof client.sendMessage !== "function") {
@@ -507,8 +576,17 @@ class WhatsAppService extends EventEmitter {
       if (invalid) return invalid;
       // whatsapp-web.js 1.34.7: sendMessage(chatId, content, { quotedMessageId })
       // sends a quote-reply to the given message id.
-      const options = quotedMessageId ? { quotedMessageId } : undefined;
-      const msg = await this.withClient("send", () => client.sendMessage(to, body, options), ttl);
+      const sendOptions = quotedMessageId ? { quotedMessageId } : undefined;
+      // Phase 7: format the numbered emulation text (title + prompt +
+      // numbered options + reply hint) before sending. Validated
+      // options have the normalised shape {title, kind, items}.
+      const hasInteractiveOptions = Boolean(
+        options && Array.isArray(options.items) && options.items.length > 0
+      );
+      const text = hasInteractiveOptions
+        ? require("../interactive").formatOptionsMessage({ message: body, options })
+        : body;
+      const msg = await this.withClient("send", () => client.sendMessage(to, text, sendOptions), ttl);
       if (!msg) return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
       // Phase 2: persist outbound delivery state keyed by the returned id.
       const sentId = (msg.id && (msg.id._serialized || msg.id)) || null;
@@ -517,7 +595,29 @@ class WhatsAppService extends EventEmitter {
           this._deliveryStore.recordSent({ messageId: sentId, to });
         } catch (_) {}
       }
-      return ok({ to, body, quotedMessageId: quotedMessageId || null, messageId: msg.id._serialized, timestamp: Date.now() });
+      // Phase 7: register the pending options so the next "1"/"2"/label
+      // reply in this chat normalises to an interactive_reply event.
+      // The key is the chat JID (toJid normalises a bare number to
+      // @c.us and leaves a @g.us group id alone); on any resolution
+      // failure the raw `to` is used so a send never fails here.
+      if (hasInteractiveOptions && sentId && this._interactiveOptions) {
+        let chatId = to;
+        try {
+          chatId = require("../ipc/jid").toJid(to);
+        } catch (_) {}
+        try {
+          this._interactiveOptions.register(chatId, {
+            items: options.items,
+            originalMessageId: sentId,
+          });
+        } catch (_) {}
+      }
+      const result = { to, body, quotedMessageId: quotedMessageId || null, messageId: msg.id._serialized, timestamp: Date.now() };
+      if (hasInteractiveOptions) {
+        result.options = { kind: options.kind, title: options.title, items: options.items };
+        result.interactive = true;
+      }
+      return ok(result);
     } catch (err) {
       return fail("SEND_FAILED", String(err && err.message ? err.message : err));
     }
@@ -1033,6 +1133,236 @@ class WhatsAppService extends EventEmitter {
 
   async demoteGroupParticipants(groupId, numbers) {
     return this._mutateGroupParticipants(groupId, numbers, "demoteParticipants");
+  }
+
+  // ---- Phase 7: polls, profile, typing ----
+  // Polls are NATIVELY supported by whatsapp-web.js 1.34.7: `new Poll(
+  // question, options, { allowMultipleAnswers })` passed to
+  // client.sendMessage. No NOT_SUPPORTED path is needed for the pinned
+  // library version, but the Poll class is required lazily so a build
+  // without it reports NOT_SUPPORTED instead of crashing.
+  async sendPoll({ to, question, options, allowMultiple = false }) {
+    if (!to) return fail("BAD_REQUEST", "`to` is required.");
+    if (typeof question !== "string" || !question.trim()) {
+      return fail("BAD_REQUEST", "`question` is required and cannot be empty.");
+    }
+    if (question.trim().length > 255) {
+      return fail("BAD_REQUEST", "`question` exceeds the 255 character limit.");
+    }
+    if (!Array.isArray(options) || options.length < 2 || options.length > 12) {
+      return fail("BAD_REQUEST", "`options` must be an array of 2–12 strings.");
+    }
+    const bad = options.findIndex(
+      (o) => typeof o !== "string" || !o.trim() || o.trim().length > 100
+    );
+    if (bad !== -1) {
+      return fail(
+        "BAD_REQUEST",
+        `\`options[${bad}]\` must be a non-empty string of at most 100 characters.`
+      );
+    }
+    if (allowMultiple !== undefined && typeof allowMultiple !== "boolean") {
+      return fail("BAD_REQUEST", "`allowMultiple` must be a boolean when present.");
+    }
+    if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    const client = this.client;
+    if (!client || typeof client.sendMessage !== "function") {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
+    }
+    let Poll;
+    try {
+      ({ Poll } = require("whatsapp-web.js"));
+    } catch (err) {
+      return fail("NOT_SUPPORTED", `Polls are not supported by this whatsapp-web.js build (${err && err.message ? err.message : err}).`);
+    }
+    if (typeof Poll !== "function") {
+      return fail("NOT_SUPPORTED", "Polls are not supported by this whatsapp-web.js build (no Poll class).");
+    }
+    try {
+      const poll = new Poll(question.trim(), options.map((o) => o.trim()), {
+        allowMultipleAnswers: allowMultiple === true,
+      });
+      const msg = await this.withClient("sendPoll", () => client.sendMessage(to, poll), 60000);
+      if (!msg) return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
+      const messageId = (msg.id && (msg.id._serialized || msg.id)) || null;
+      if (messageId && this._deliveryStore) {
+        try {
+          this._deliveryStore.recordSent({ messageId, to });
+        } catch (_) {}
+      }
+      return ok({
+        to,
+        messageId,
+        timestamp: Date.now(),
+        question: question.trim(),
+        options: options.map((o) => o.trim()),
+        allowMultiple: allowMultiple === true,
+      });
+    } catch (err) {
+      return fail("SEND_POLL_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  // Profile: GET reads the linked account's own number, display name
+  // (pushname) and about (status message); POST updates the name
+  // (Client.setDisplayName) and/or about (Client.setStatus) — both
+  // natively supported by whatsapp-web.js 1.34.7. The about text comes
+  // from the account's own Contact (Contact.getAbout); when WhatsApp
+  // does not return it (privacy / not hydrated) it is null, not an
+  // error. WhatsApp caps the about/status text at 139 characters.
+  async getProfile() {
+    if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    const client = this.client;
+    if (!client) {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
+    }
+    const number =
+      (this.account && this.account.number) ||
+      (client.info && client.info.wid && client.info.wid.user) ||
+      null;
+    const name =
+      (this.account && this.account.pushname) ||
+      (client.info && (client.info.pushname || client.info.name)) ||
+      null;
+    let about = null;
+    const meJid =
+      number
+        ? `${number}@c.us`
+        : (client.info && client.info.wid && client.info.wid._serialized) || null;
+    if (meJid && typeof client.getContactById === "function") {
+      try {
+        const contact = await this.withClient("getProfileContact", () =>
+          client.getContactById(meJid)
+        );
+        if (contact && typeof contact.getAbout === "function") {
+          const value = await this.withClient("getProfileAbout", () => contact.getAbout());
+          if (typeof value === "string") about = value;
+        }
+      } catch (_) {
+        about = null;
+      }
+    }
+    return ok({ number, name, about });
+  }
+
+  async updateProfile({ name, about }) {
+    if (name === undefined && about === undefined) {
+      return fail("BAD_REQUEST", "Provide `name` and/or `about` to update.");
+    }
+    if (name !== undefined && (typeof name !== "string" || !name.trim() || name.trim().length > 100)) {
+      return fail("BAD_REQUEST", "`name` must be a non-empty string of at most 100 characters.");
+    }
+    if (about !== undefined && (typeof about !== "string" || about.length > 139)) {
+      return fail("BAD_REQUEST", "`about` must be a string of at most 139 characters.");
+    }
+    if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    const client = this.client;
+    if (!client) {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
+    }
+    // Check support before mutating anything, so a missing method can
+    // never leave the profile half-updated.
+    if (name !== undefined && typeof client.setDisplayName !== "function") {
+      return fail("NOT_SUPPORTED", "This client version does not support changing the display name.");
+    }
+    if (about !== undefined && typeof client.setStatus !== "function") {
+      return fail("NOT_SUPPORTED", "This client version does not support changing the about/status text.");
+    }
+    try {
+      // Read the current profile first: the response is the current
+      // values with the requested updates applied. (Re-reading the
+      // name from client.info after setDisplayName would return the
+      // pushname from login time — the library does not refresh it —
+      // so the just-set name would be lost from the response.)
+      const current = await this.getProfile();
+      if (!current.ok) return current;
+      if (name !== undefined) {
+        const couldSet = await this.withClient("setDisplayName", () =>
+          client.setDisplayName(name.trim())
+        );
+        // whatsapp-web.js 1.34.7 setDisplayName returns false when the
+        // connection cannot set the pushname (Conn.canSetMyPushname).
+        if (couldSet === false) {
+          return fail(
+            "NOT_SUPPORTED",
+            "WhatsApp refused the display-name change for this session (the connection cannot set the pushname right now)."
+          );
+        }
+        current.name = name.trim();
+        if (this.account) this.account.pushname = name.trim();
+      }
+      if (about !== undefined) {
+        await this.withClient("setProfileStatus", () => client.setStatus(about));
+        current.about = about;
+      }
+      return ok({ number: current.number, name: current.name, about: current.about });
+    } catch (err) {
+      return fail("PROFILE_UPDATE_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  // Typing / recording state: natively supported by whatsapp-web.js
+  // 1.34.7 on Chat objects (sendStateTyping / sendStateRecording /
+  // clearState). Each state lasts ~25 seconds on WhatsApp's side unless
+  // cleared sooner; `typing: false` clears it immediately. When the
+  // chat does not expose the method (older client), the call is a
+  // no-op that still answers 200 with the state false — never a 409 —
+  // per the Phase 7 spec.
+  async _getChatForState(chatId) {
+    if (!chatId) return fail("BAD_REQUEST", "`chatId` is required.");
+    if (this.state !== STATE.READY) {
+      return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    }
+    const client = this.client;
+    if (!client || typeof client.getChatById !== "function") {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
+    }
+    let chat = null;
+    try {
+      chat = await this.withClient("getChatForState", () => client.getChatById(chatId));
+    } catch (err) {
+      return fail("NOT_FOUND", `Chat with ID "${chatId}" was not found (${err && err.message ? err.message : err}).`);
+    }
+    if (!chat) return fail("NOT_FOUND", `Chat with ID "${chatId}" was not found.`);
+    return chat;
+  }
+
+  async setTyping({ chatId, typing }) {
+    if (typeof typing !== "boolean") {
+      return fail("BAD_REQUEST", "`typing` is required and must be true or false.");
+    }
+    const chat = await this._getChatForState(chatId);
+    if (chat && chat.ok === false) return chat;
+    try {
+      if (typing) {
+        if (typeof chat.sendStateTyping !== "function") {
+          return ok({ chatId, typing: false, supported: false });
+        }
+        await this.withClient("sendStateTyping", () => chat.sendStateTyping());
+        return ok({ chatId, typing: true });
+      }
+      if (typeof chat.clearState !== "function") {
+        return ok({ chatId, typing: false, supported: false });
+      }
+      await this.withClient("clearChatState", () => chat.clearState());
+      return ok({ chatId, typing: false });
+    } catch (err) {
+      return fail("TYPING_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  async setRecording({ chatId }) {
+    const chat = await this._getChatForState(chatId);
+    if (chat && chat.ok === false) return chat;
+    try {
+      if (typeof chat.sendStateRecording !== "function") {
+        return ok({ chatId, recording: false, supported: false });
+      }
+      await this.withClient("sendStateRecording", () => chat.sendStateRecording());
+      return ok({ chatId, recording: true });
+    } catch (err) {
+      return fail("RECORDING_FAILED", String(err && err.message ? err.message : err));
+    }
   }
 
   async getMediaInfo({ messageId }) {

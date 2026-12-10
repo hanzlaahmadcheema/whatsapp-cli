@@ -357,6 +357,16 @@ function isEventEligible(eventType, payload, accountInfo) {
     return isIncomingMessageEligible(data, accountInfo);
   }
 
+  // 3b. Phase 7 — an interactive reply IS an incoming message (the raw
+  // "2" reply, normalised), so it passes the same eligibility filter as
+  // message.received: outgoing replies never match, and group replies
+  // need the same mention rule as any other group message.
+  if (eventType === "interactive_reply") {
+    const data = payload?.data;
+    if (!data) return false;
+    return isIncomingMessageEligible(data, accountInfo);
+  }
+
   // 4. Default: reject unknown / unapproved event types
   return false;
 }
@@ -686,6 +696,36 @@ class WebhookBridge {
         timestamp: Math.floor(timestampMs / 1000),
       });
       this.dispatchToSubscribers(type, payload);
+      return;
+    }
+
+    // 6. Phase 7 — an inbound reply to an emulated buttons/lists
+    // message, normalised by the service to an `interactive_reply`
+    // broadcast ({optionId, label, originalMessageId} plus the message
+    // summary fields). Dispatched as the webhook event of the same
+    // name; eligibility is the same incoming-message filter as
+    // message.received (see isEventEligible). The raw "2" reply itself
+    // already went out as message.received via the `message` branch
+    // above, so this event is the normalised convenience copy.
+    if (type === "interactive_reply") {
+      const messageId = rawEvent.messageId || rawEvent.id || null;
+      if (!messageId) return;
+      const dedupKey = `interactive_reply:${messageId}`;
+      if (this.isDuplicate(dedupKey)) return;
+      this.markSeen(dedupKey);
+      const timestamp =
+        typeof rawEvent.timestamp === "number"
+          ? rawEvent.timestamp
+          : Math.floor(Date.now() / 1000);
+      const { event: _event, ...data } = rawEvent;
+      const payload = createEventPayload({
+        event: "interactive_reply",
+        data: { ...data, messageId },
+        account: resolveAccountInfo(this, {}),
+        eventId: `evt_irl_${messageId}`,
+        timestamp,
+      });
+      this.dispatchToSubscribers("interactive_reply", payload);
       return;
     }
   }
