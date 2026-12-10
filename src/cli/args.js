@@ -33,6 +33,7 @@ const COMMANDS = new Set([
   "restart",
   "token",
   "keys",
+  "sessions",
 ]);
 
 function parseArgs(argv) {

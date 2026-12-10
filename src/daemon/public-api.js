@@ -153,7 +153,7 @@ function corsHeadersFor(origin, allowlist) {
   return {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "x-wa-token, authorization, content-type",
+    "access-control-allow-headers": "x-wa-token, authorization, content-type, x-wa-session",
     "access-control-max-age": "86400",
     vary: "Origin",
   };

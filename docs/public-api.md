@@ -181,6 +181,15 @@ and an `admin` key (including the default `WA_API_KEY` / stored token)
 may use everything. A key with too little scope gets `403
 FORBIDDEN_SCOPE`.
 
+**Sessions (Phase 5).** Every route also accepts an optional
+`X-WA-Session: <name>` header naming the session to address. Omit it and
+the request targets the default session (`session`). A malformed name
+answers `400 INVALID_SESSION`; a well-formed name the daemon does not
+serve — including a key bound to a different session — answers `404
+SESSION_NOT_FOUND`. Each session runs its own daemon on its own port, so
+in practice you point at that session's daemon and send its name (the
+`wa` CLI does this automatically); see the Phase 5 section below.
+
 ### Examples
 
 ```bash
@@ -595,6 +604,112 @@ key id. In public mode never serve the API over plain HTTP: use TLS
 automatic HTTPS, and firewall the daemon port so only the proxy can
 reach it. Never put a key in client-side (browser) code, a public repo,
 a URL, or a log line.
+
+### Phase 5 — multi-number sessions
+
+One host can serve several WhatsApp numbers, each with its own session —
+its own daemon process, its own port, its own QR scan, its own token and
+keys, its own message store. The default session is `session`, and
+running it exactly as before (no `--session`, no `WA_SESSION`) changes
+nothing: same commands, same paths, same token.
+
+**Session names.** `--session <name>` on any `wa` command, or
+`WA_SESSION=<name>` in the environment. Names must match
+`^[a-z0-9][a-z0-9_-]{0,31}$` (lowercase start, lowercase/digits/`_`/`-`,
+max 32 chars); anything else is refused with `400 INVALID_SESSION` —
+on the CLI (exit 2, before any command runs) and on the API. The
+pattern also guarantees a name can never escape its own directories.
+
+**Layout (isolation).** A named session never reads another session's
+auth or token file — each daemon only ever opens its own paths:
+
+| | Default session (`session`) | Named session (`<name>`) |
+| --- | --- | --- |
+| Auth dir | `.wwebjs_auth/` | `.wwebjs_auth/<name>/` |
+| Web-build cache | `.wwebjs_cache/` | `.wwebjs_cache/<name>/` |
+| Data dir | `.data/` | `.data/<name>/` |
+| Daemon file / token / keys | `.data/daemon.json`, `.data/api-keys.json` | `.data/<name>/daemon.json`, `.data/<name>/api-keys.json` |
+| Messages / delivery / media / queue / webhooks | `.data/messages.jsonl`, … | `.data/<name>/messages.jsonl`, … |
+
+**One daemon per number.** Each session runs its own daemon on its own
+port — give each one a fixed port, or let it pick a random one and read
+it back from `.data/<name>/daemon.json` (the assigned port is recorded
+there, with `startedAt` and the session name):
+
+```bash
+# Sales number: its own daemon, port 3001
+wa daemon --session sales --host 0.0.0.0 --port 3001
+# Support number: its own daemon, port 3002
+wa daemon --session support --host 0.0.0.0 --port 3002
+
+# Every command accepts --session (or WA_SESSION)
+wa login --session sales        # QR for the sales number
+wa status --session sales
+wa send --session sales 15551234567@c.us "Hello from sales"
+wa token show --session sales   # this session's own API key
+```
+
+**QR, one scan per number.** `wa login --session <name>` prints that
+session's QR code; scan it with the phone that owns that number
+(WhatsApp → **Settings → Linked Devices → Link a device**). Each phone
+links its own number — one scan per number, one daemon per number.
+Stopping one session never affects the others.
+
+**Management.**
+
+```bash
+# List sessions: name, state, number, port, startedAt
+wa sessions list
+
+# Stop one session's daemon (other sessions keep running)
+wa sessions stop sales
+
+# Remove a session: only when it is logged out, and only with --confirm.
+# Deletes the session's auth dir, web-build cache and data dir, and
+# reports every path deleted. The default session cannot be removed
+# this way — unlink it with `wa logout` instead.
+wa sessions remove sales --confirm
+```
+
+Without `--confirm`, `wa sessions remove` prints what would be deleted
+and deletes nothing. Removing a still-linked session (or one whose
+daemon is still running) is refused — run
+`wa logout --session <name>` first.
+
+**API.** Every endpoint accepts an optional `X-WA-Session: <name>`
+header; omit it and the request targets the default session. A
+well-formed name the daemon does not serve answers `404
+SESSION_NOT_FOUND` (the error names the session that daemon does
+serve); a malformed name answers `400 INVALID_SESSION`. `GET /status`
+also reports the session in its `session` field. The `wa` CLI sends
+the header automatically, so `wa --session sales …` just works.
+
+```bash
+# Sales daemon on 3001, sales key
+curl http://host:3001/status -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: sales"
+curl -X POST http://host:3001/send -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: sales" \
+  -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "message": "Hello"}'
+# Wrong session for this daemon -> 404 SESSION_NOT_FOUND
+curl http://host:3001/status -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: support"
+```
+
+**Session-scoped keys (Phase 4 records, extended).** A key record may
+carry an optional `session`: `wa keys create --name crm-sales --scope
+send --session sales` binds the new key to `sales` (shown in `wa keys
+list`), and `POST /keys` accepts the same `session` field — but only
+for the session that daemon serves; creating a key for another session
+on this daemon is `400 INVALID_SESSION`. A bound key used against any
+other session answers `404 SESSION_NOT_FOUND`. A key with no `session`
+behaves as before (it lives in that session's keys file, so it can only
+ever authenticate on that session's daemon). A key from one session
+never authenticates on another session's daemon — the tokens and keys
+files are separate, so token A is simply `401 UNAUTHORIZED` there.
+
+**Limits.** This is still one phone number per daemon process — there
+is no shared multi-number daemon. A session's QR, messages, media,
+queue and webhooks are all separate, and there is no cross-session
+send: to message as another number, call that session's daemon.
 
 ### Hardening behaviour
 

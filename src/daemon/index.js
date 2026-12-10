@@ -13,6 +13,15 @@ function parseArgs(argv, env = process.env) {
     const i = argv.indexOf(flag);
     return i !== -1 ? argv[i + 1] : undefined;
   };
+  // Phase 5 — named sessions: --session / WA_SESSION (default "session").
+  // A malformed name fails the daemon start loudly instead of addressing
+  // the wrong number's session.
+  const { resolveSessionName, sessionPaths } = require("../config/sessions");
+  const session = resolveSessionName({
+    flags: { session: idx("--session") },
+    env,
+  });
+  const sp = sessionPaths(session);
   // Flags win over env vars, env vars win over the loopback defaults.
   const config = resolvePublicConfig({
     flags: {
@@ -39,6 +48,11 @@ function parseArgs(argv, env = process.env) {
   return {
     detach: argv.includes("--detach"),
     foreground: argv.includes("--foreground"),
+    // Phase 5 — the session this daemon serves. Its auth, cache and data
+    // dirs are the session-scoped ones; a named session never reads the
+    // default session's auth or token file, or vice versa.
+    session,
+    sessionPaths: sp,
     host: config.host,
     port: config.port,
     tlsCert: config.tlsCert,
@@ -55,6 +69,11 @@ function parseArgs(argv, env = process.env) {
 
 async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
+
+  // Phase 5: pin the active session for this process before any module
+  // reads a session-scoped path, so the service, server, stores and
+  // webhook bridge all use this session's directories.
+  process.env.WA_SESSION = args.session;
 
   if (args.detach) {
     spawnDetached();
@@ -83,11 +102,20 @@ async function main(argv = process.argv.slice(2)) {
     networkTimeoutMs: settings.networkTimeoutMs,
     backoffBaseMs: settings.retryBackoffBaseMs,
     queueConfig: args.queueConfig,
+    // Phase 5 — this daemon serves one session: its WhatsApp client
+    // (auth/cache dirs) and its durable stores (messages, delivery,
+    // media, webhooks) all live under that session's directories.
+    sessionName: args.session,
+    authDir: args.sessionPaths.authDir,
+    cacheDir: args.sessionPaths.cacheDir,
+    dataDir: args.sessionPaths.dataDir,
   });
   const server = new DaemonServer({
     service,
     host: args.host,
     port: args.port,
+    sessionName: args.session,
+    webhookDataDir: args.sessionPaths.webhookDir,
     // WA_API_KEY wins over the auto-generated token; undefined keeps the
     // existing auto-generation behaviour.
     token: args.token || undefined,
@@ -108,6 +136,7 @@ async function main(argv = process.argv.slice(2)) {
   await server.start();
   daemonStore.write({
     pid: process.pid,
+    session: args.session,
     host: args.host,
     port: server.port,
     token: server.token,
@@ -116,7 +145,7 @@ async function main(argv = process.argv.slice(2)) {
   });
 
   const scheme = server.isHttps ? "https" : "http";
-  console.log(`wa daemon listening on ${scheme}://${args.host}:${server.port} (pid ${process.pid})`);
+  console.log(`wa daemon (session "${args.session}") listening on ${scheme}://${args.host}:${server.port} (pid ${process.pid})`);
   if (args.queueConfig && args.queueConfig.enabled) {
     const q = args.queueConfig;
     console.log(

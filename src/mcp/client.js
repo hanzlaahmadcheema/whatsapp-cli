@@ -65,7 +65,9 @@ class WhatsAppMcpClient {
 
     try {
       const url = new URL(ROUTES.RECEIVE, this.base);
-      const req = http.get(url, { headers: { "x-wa-token": this.token } }, (res) => {
+      // Phase 5: name the session, as in transport.request — the MCP
+      // server talks to the daemon for the session in WA_SESSION.
+      const req = http.get(url, { headers: { "x-wa-token": this.token, "x-wa-session": process.env.WA_SESSION || "session" } }, (res) => {
         if (res.statusCode !== 200) {
           this._scheduleSseReconnect();
           return;

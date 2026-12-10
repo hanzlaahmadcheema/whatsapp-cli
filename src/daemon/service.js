@@ -12,6 +12,10 @@ class WhatsAppService extends EventEmitter {
   constructor(opts = {}) {
     super();
     this.opts = opts;
+    // Phase 5: opts.sessionName / opts.authDir / opts.cacheDir flow
+    // through the Controller into the WhatsApp client, so this service's
+    // client authenticates as exactly one session (its own auth dir and
+    // web-build cache). opts.dataDir scopes the durable stores below.
     this.controller = new Controller(opts);
     this.state = STATE.UNLINKED;
     this.lastError = null;

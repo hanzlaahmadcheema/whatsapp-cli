@@ -40,6 +40,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `/webhooks/*`, `/media/clean`). Wrong scope is `403 FORBIDDEN_SCOPE`.
   - Per-key rate limiting: `WA_RATE_LIMIT_PER_MIN` (60) also applied per
     key id across IPs, on top of the per-IP+key floor; `429 RATE_LIMITED`.
+- **Multi-number sessions (Phase 5)** (`docs/public-api.md`):
+  - Named sessions: `--session <name>` on every `wa` command, or
+    `WA_SESSION=<name>`; the default session is `session` and is
+    unchanged (legacy flat layout). Names must match
+    `^[a-z0-9][a-z0-9_-]{0,31}$`, else `400 INVALID_SESSION`.
+  - Isolation per session: auth `.wwebjs_auth/<name>/`, cache
+    `.wwebjs_cache/<name>/`, data `.data/<name>/` (daemon file, token,
+    keys, messages, delivery, media, queue, webhooks). No session reads
+    another session's auth or token file.
+  - One daemon per number on its own port (`wa daemon --session sales
+    --port 3001`); the assigned port is recorded in
+    `.data/<name>/daemon.json`. `wa login|status|send --session <name>`;
+    one QR scan per number (Settings → Linked Devices per phone).
+  - `wa sessions list` (name, state, number, port, startedAt),
+    `wa sessions stop <name>`, `wa sessions remove <name> --confirm`
+    (logged-out sessions only; deletes the session's auth, cache and
+    data dirs and reports what was deleted).
+  - Every REST endpoint accepts `X-WA-Session: <name>` (omit it for the
+    default session); wrong session is `404 SESSION_NOT_FOUND`. Keys may
+    be bound to a session (`wa keys create … --session <name>`,
+    `POST /keys` with a `session` field) and then only work on it.
+    Still one phone number per daemon process.
 
 ## [1.1.0] - 2026-10-30
 
