@@ -192,8 +192,11 @@ test("service detects detached-frame errors and triggers recovery", async () => 
 
 test("store daemon file roundtrip", () => {
   const daemon = require("../../src/store/daemon");
+  const os = require("os");
+  const path = require("path");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-daemon-test-"));
   const orig = paths.daemonFile;
-  paths.daemonFile = "/tmp/opencode/wa-daemon-test.json";
+  paths.daemonFile = path.join(tmpDir, "wa-daemon-test.json");
   try {
     daemon.write({ pid: 42, port: 9999, token: "tok" });
     assert.equal(daemon.read().port, 9999);
@@ -201,7 +204,7 @@ test("store daemon file roundtrip", () => {
     assert.equal(daemon.read().state, "ready");
   } finally {
     try {
-      fs.unlinkSync(paths.daemonFile);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch (_) {}
     paths.daemonFile = orig;
   }

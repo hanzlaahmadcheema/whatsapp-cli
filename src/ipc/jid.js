@@ -22,7 +22,7 @@ function isGroupJid(input) {
 }
 
 function isLidJid(input) {
-  return /^\d+@lid$/.test(input);
+  return /^[1-9]\d{6,14}@lid$/.test(input);
 }
 
 function toContactJid(input) {
@@ -38,8 +38,37 @@ function toContactJid(input) {
 function toJid(input) {
   if (isContactJid(input)) return input;
   if (isGroupJid(input)) return input;
+  // TC-14a: a Linked Identity (@lid) is a distinct chat identity, not a
+  // phone number — never rewrite it to @c.us. WhatsApp now routes many
+  // 1:1 chats by LID, so rewriting it loses the chat the reply arrives in.
   if (isLidJid(input)) return input;
   return toContactJid(input);
+}
+
+// Canonical chat keys for a JID: the JID itself plus, for a 1:1 chat,
+// the same digits under the other 1:1 suffix (@c.us <-> @lid). WhatsApp
+// may report the same conversation under either suffix, and a reply
+// under either form must find the pending entry. This covers the
+// same-digits case only: the live TC-14a first attempt had different
+// digits (options registered under 923124706501@c.us, the "1" reply
+// arrived in 244410113613956@lid), so that case is covered by the
+// sent-message-id alias in service.js, not by these keys. Group
+// JIDs have no equivalent form.
+function canonicalChatKeys(input) {
+  if (!input) return [];
+  const str = String(input);
+  const keys = [str];
+  const digits = stripDigits(str);
+  if (
+    (str.endsWith(CONTACT_SUFFIX) || str.endsWith(LID_SUFFIX)) &&
+    /^[1-9]\d{6,14}$/.test(digits)
+  ) {
+    for (const suffix of [CONTACT_SUFFIX, LID_SUFFIX]) {
+      const key = `${digits}${suffix}`;
+      if (!keys.includes(key)) keys.push(key);
+    }
+  }
+  return keys;
 }
 
 function shortJid(jid) {
@@ -55,6 +84,7 @@ module.exports = {
   isContactJid,
   isGroupJid,
   isLidJid,
+  canonicalChatKeys,
   toJid,
   shortJid,
 };

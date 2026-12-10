@@ -41,7 +41,7 @@ function streamLogin(base, token, initialQr = null) {
     const url = new URL(ROUTES.LOGIN, base);
     const req = get(
       url,
-      { headers: { "x-wa-token": token } },
+      { headers: { "x-wa-token": token, "x-wa-session": process.env.WA_SESSION || "session" } },
       (res) => {
         if (res.statusCode !== 200) {
           reject(new Error("login stream failed: HTTP " + res.statusCode));
@@ -372,7 +372,7 @@ async function cmdReceive(argv) {
   await new Promise((resolve) => {
     const { get } = require("http");
     const url = new URL(ROUTES.RECEIVE, base);
-    const req = get(url, { headers: { "x-wa-token": token } }, (res) => {
+    const req = get(url, { headers: { "x-wa-token": token, "x-wa-session": process.env.WA_SESSION || "session" } }, (res) => {
       res.setEncoding("utf8");
       let buf = "";
       res.on("data", (chunk) => {
@@ -405,12 +405,303 @@ async function cmdLogout() {
   console.log(`${EMOJI.y} ${pc.green("Logged out.")}`);
 }
 
-async function cmdDaemon() {
+async function cmdDaemon(parsed) {
+  const flags = (parsed && parsed.flags) || {};
+  // `wa daemon` with no flags keeps its old meaning: show daemon state.
+  // With --host/--port/--tls-cert/--tls-key/--foreground/--detach/--queue (or
+  // `wa daemon start`) it starts the daemon in the foreground instead.
+  const wantsStart =
+    (parsed && parsed.positional && parsed.positional[0] === "start") ||
+    flags.start ||
+    flags.host ||
+    flags.port ||
+    flags["tls-cert"] ||
+    flags["tls-key"] ||
+    flags.foreground ||
+    flags.detach ||
+    flags.queue;
+  if (wantsStart) {
+    const argv = [];
+    if (flags.host) argv.push("--host", String(flags.host));
+    if (flags.port) argv.push("--port", String(flags.port));
+    // Phase 5 — start the daemon for a named session.
+    if (flags.session) argv.push("--session", String(flags.session));
+    if (flags["tls-cert"]) argv.push("--tls-cert", String(flags["tls-cert"]));
+    if (flags["tls-key"]) argv.push("--tls-key", String(flags["tls-key"]));
+    if (flags.foreground) argv.push("--foreground");
+    if (flags.detach) argv.push("--detach");
+    // Phase 3 — send queue flags are forwarded to the daemon entry point.
+    if (flags.queue) argv.push("--queue");
+    if (flags["send-delay-ms"]) argv.push("--send-delay-ms", String(flags["send-delay-ms"]));
+    if (flags["send-jitter-ms"]) argv.push("--send-jitter-ms", String(flags["send-jitter-ms"]));
+    if (flags["per-contact-cooldown-ms"]) argv.push("--per-contact-cooldown-ms", String(flags["per-contact-cooldown-ms"]));
+    if (flags["daily-cap"]) argv.push("--daily-cap", String(flags["daily-cap"]));
+    const { main } = require("../daemon");
+    await main(argv);
+    return;
+  }
   const { base, token } = await getDaemon();
   const res = await request(base, token, "GET", ROUTES.STATUS);
   const stateColor =
     res.ok ? pc.green : res.state === "connecting" ? pc.yellow : pc.red;
   console.log(pair("Daemon state", stateColor(res.ok ? res.state : "unknown")));
+}
+
+// API key management: `wa token show` / `wa token rotate`.
+// The key is the daemon's x-wa-token. WA_API_KEY, when set in the
+// environment, always wins over the stored key.
+async function cmdToken(parsed) {
+  const { getOrCreateToken, getStoredToken, rotateStoredToken } = require("../ipc/token");
+  const daemonStore = require("../store/daemon");
+  const sub = parsed && parsed.positional ? parsed.positional[0] : undefined;
+
+  if (sub === "show") {
+    const envKey = process.env.WA_API_KEY || null;
+    const stored = getStoredToken();
+    const token = envKey || stored || getOrCreateToken();
+    const d = daemonStore.read();
+    const scheme = d && d.tls ? "https" : process.env.WA_TLS_CERT ? "https" : "http";
+    const host = (d && d.host) || process.env.WA_HOST || "127.0.0.1";
+    const port = (d && d.port) || process.env.WA_PORT || "(random port — start the daemon first)";
+    console.log(pair("API key", token));
+    console.log(pair("Base URL", `${scheme}://${host}:${port}`));
+    if (envKey) console.log(pc.dim("Key comes from WA_API_KEY in the environment."));
+    else if (!d) console.log(pc.dim("Daemon is not running; start it to get a stable base URL."));
+    console.log(pc.yellow("Keep this key secret. Anyone with it can send WhatsApp messages as this account."));
+    return;
+  }
+
+  if (sub === "rotate") {
+    const token = rotateStoredToken();
+    console.log(pair("New API key", token));
+    console.log("Restart the daemon for the new key to take effect: wa stop && wa daemon start");
+    if (process.env.WA_API_KEY) {
+      console.log(
+        pc.yellow(
+          "Warning: WA_API_KEY is set in the environment and overrides the stored key. " +
+            "Unset it for the rotated key to take effect."
+        )
+      );
+    }
+    console.log(pc.yellow("The old key stops working after the restart. Print this key once and store it safely."));
+    return;
+  }
+
+  console.log("Usage: wa token <show|rotate>");
+  console.log("  show    Print the current API key and the daemon base URL");
+  console.log("  rotate  Generate a new API key (restart the daemon to apply it)");
+  process.exit(2);
+}
+
+async function cmdKeys(parsed) {
+  const { ApiKeyStore, SCOPES } = require("../daemon/api-keys");
+  const store = new ApiKeyStore();
+  const sub = parsed && parsed.positional ? parsed.positional[0] : undefined;
+  const flags = (parsed && parsed.flags) || {};
+
+  if (sub === "create") {
+    const name = flags.name || flags.n;
+    const scope = flags.scope || flags.s;
+    if (!name || !scope) {
+      console.error("Usage: wa keys create --name <name> --scope read|send|admin [--session <name>]");
+      process.exit(2);
+    }
+    // Phase 5: a key created while operating on a named session is bound
+    // to that session (recorded in the key, enforced by the daemon); a
+    // key for the default session stays unbound, as before.
+    const { resolveSessionName, DEFAULT_SESSION } = require("../config/sessions");
+    let session = null;
+    try {
+      const active = resolveSessionName({ flags, env: process.env });
+      if (active !== DEFAULT_SESSION) session = active;
+    } catch (err) {
+      console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
+      process.exit(2);
+    }
+    try {
+      const { key, plaintext } = store.create({ name, scope, session });
+      console.log(pair("API key", plaintext));
+      console.log(pair("Key id", key.id));
+      console.log(pair("Name", key.name));
+      console.log(pair("Scope", key.scope));
+      if (key.session) console.log(pair("Session", key.session));
+      console.log(
+        pc.yellow(
+          "This key is shown ONCE — it is stored only as a hash and cannot be retrieved again. " +
+            "Copy it now and store it safely."
+        )
+      );
+      console.log(pc.dim("The old key (if any) is unaffected; revoke this one with: wa keys revoke " + key.id));
+    } catch (err) {
+      console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (sub === "list") {
+    const keys = store.list();
+    if (keys.length === 0) {
+      console.log(pc.dim("No scoped API keys. The default key (WA_API_KEY / stored daemon token) is still the admin key."));
+      console.log(pc.dim("Create one with: wa keys create --name <name> --scope read|send|admin"));
+      return;
+    }
+    console.log(header(`api keys (${keys.length})`));
+    const rows = keys.map((k) => [
+      pc.cyan(k.id),
+      k.name,
+      k.scope === "admin" ? pc.red(k.scope) : k.scope === "send" ? pc.yellow(k.scope) : pc.green(k.scope),
+      // Phase 5: session binding, or — when unbound.
+      k.session ? pc.cyan(k.session) : pc.dim("—"),
+      k.createdAt ? k.createdAt.slice(0, 10) : pc.dim("—"),
+      k.lastUsedAt ? k.lastUsedAt.slice(0, 19).replace("T", " ") : pc.dim("never"),
+      k.revoked ? pc.red("revoked") : pc.dim("active"),
+    ]);
+    console.log(table(rows) + "\n");
+    console.log(pc.dim("Key values are never shown here — a key is printed only once, at creation or rotation."));
+    return;
+  }
+
+  if (sub === "revoke") {
+    const id = parsed.positional[1];
+    if (!id) {
+      console.error("Usage: wa keys revoke <id>");
+      process.exit(2);
+    }
+    const key = store.revoke(id);
+    if (!key) {
+      console.error(`${EMOJI.fail} ${pc.red(`No API key with id "${id}".`)}`);
+      process.exit(1);
+    }
+    console.log(`${EMOJI.ok} ${pc.green("Revoked key")} ${pc.cyan(key.id)} (${key.name}, ${key.scope}). It stops working immediately.`);
+    return;
+  }
+
+  if (sub === "rotate") {
+    const id = parsed.positional[1];
+    if (!id) {
+      console.error("Usage: wa keys rotate <id>");
+      process.exit(2);
+    }
+    try {
+      const { key, plaintext } = store.rotate(id);
+      console.log(pair("New API key", plaintext));
+      console.log(pair("Key id", key.id));
+      console.log(pair("Name", key.name));
+      console.log(pair("Scope", key.scope));
+      console.log(pc.yellow("The old key stops working immediately — no restart needed. This is the only time the new key is shown."));
+    } catch (err) {
+      console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  console.log("Usage: wa keys <create|list|revoke|rotate>");
+  console.log("  create --name <name> --scope read|send|admin [--session <name>]  Create a scoped key (printed once)");
+  console.log("  list                                            List keys (never shows key values)");
+  console.log("  revoke <id>                                     Revoke a key immediately");
+  console.log("  rotate <id>                                     Replace a key (old one stops working at once)");
+  process.exit(2);
+}
+
+// Phase 5 — session management: `wa sessions list|stop|remove`.
+// Each session is one WhatsApp number with its own daemon, auth dir and
+// data dir; the default session is `session`.
+async function cmdSessions(parsed) {
+  const { listSessions, stopSession, removeSession, isValidSessionName } =
+    require("../config/sessions");
+  const sub = (parsed && parsed.positional && parsed.positional[0]) || "list";
+  const flags = (parsed && parsed.flags) || {};
+
+  if (sub === "list") {
+    const rows = await listSessions();
+    if (rows.length === 0) {
+      console.log(pc.dim("No sessions."));
+      return;
+    }
+    console.log(header(`sessions (${rows.length})`));
+    const tableRows = rows.map((s) => [
+      pc.cyan(s.name),
+      s.state === "ready"
+        ? pc.green(s.state)
+        : s.state === "stopped"
+          ? pc.dim(s.state)
+          : pc.yellow(s.state),
+      s.number ? pc.cyan(s.number) : pc.dim("—"),
+      s.port !== null && s.port !== undefined ? String(s.port) : pc.dim("—"),
+      s.startedAt ? s.startedAt.slice(0, 19).replace("T", " ") : pc.dim("—"),
+    ]);
+    console.log(table(tableRows) + "\n");
+    console.log(pc.dim("Start a session's daemon with: wa daemon --session <name> --port <n>"));
+    console.log(pc.dim("Link a number with: wa login --session <name>"));
+    return;
+  }
+
+  if (sub === "stop") {
+    const name = parsed.positional[1];
+    if (!name) {
+      console.error("Usage: wa sessions stop <name>");
+      process.exit(2);
+    }
+    if (!isValidSessionName(name)) {
+      console.error(`${EMOJI.fail} ${pc.red(`Invalid session name "${name}".`)}`);
+      process.exit(2);
+    }
+    const result = await stopSession(name);
+    if (!result.ok) {
+      console.error(`${EMOJI.fail} ${pc.red(result.error)}`);
+      process.exit(1);
+    }
+    if (result.stopped) {
+      console.log(`${EMOJI.ok} ${pc.green("Stopped session")} ${pc.cyan(name)} ${pc.dim(`(daemon pid ${result.pid})`)}.`);
+    } else {
+      console.log(`${pc.dim(`Session "${name}" was not running. ${result.note || ""}`)}`);
+    }
+    return;
+  }
+
+  if (sub === "remove") {
+    const name = parsed.positional[1];
+    if (!name) {
+      console.error("Usage: wa sessions remove <name> --confirm");
+      process.exit(2);
+    }
+    if (!isValidSessionName(name)) {
+      console.error(`${EMOJI.fail} ${pc.red(`Invalid session name "${name}".`)}`);
+      process.exit(2);
+    }
+    const confirm = Boolean(flags.confirm);
+    const result = removeSession(name, { confirm });
+    if (result.needsConfirm) {
+      console.log(`${pc.bold(pc.yellow("This will permanently delete session"))} ${pc.bold(pc.cyan(name))} ${pc.bold(pc.yellow(":"))}`);
+      if (result.wouldDelete.length === 0) {
+        console.log(`  ${pc.dim("(nothing on disk for this session)")}`);
+      } else {
+        for (const p of result.wouldDelete) console.log(`  ${pc.red("—")} ${p}`);
+      }
+      console.log(`\n${pc.dim("The session must be logged out first. To confirm, re-run with:")}`);
+      console.log(`  wa sessions remove ${name} --confirm`);
+      process.exit(1);
+    }
+    if (!result.ok) {
+      console.error(`${EMOJI.fail} ${pc.red(result.error)}`);
+      if (result.deleted && result.deleted.length > 0) {
+        console.log(`${pc.dim("Deleted before the failure:")}`);
+        for (const p of result.deleted) console.log(`  ${pc.dim(p)}`);
+      }
+      process.exit(1);
+    }
+    console.log(`${EMOJI.ok} ${pc.green("Removed session")} ${pc.cyan(name)}${pc.green(". Deleted:")}`);
+    for (const p of result.deleted) console.log(`  ${pc.dim(p)}`);
+    return;
+  }
+
+  console.log("Usage: wa sessions <list|stop|remove>");
+  console.log("  list                List sessions (name, state, number, port, startedAt)");
+  console.log("  stop <name>         Stop a session's daemon");
+  console.log("  remove <name> --confirm  Delete a logged-out session's auth, cache and data dirs");
+  process.exit(2);
 }
 
 async function cmdTui() {
@@ -1025,6 +1316,9 @@ const handlers = {
   receive: cmdReceive,
   logout: cmdLogout,
   daemon: cmdDaemon,
+  token: cmdToken,
+  keys: cmdKeys,
+  sessions: cmdSessions,
   tui: cmdTui,
   mcp: cmdMcp,
   "send-image": cmdSendImage,

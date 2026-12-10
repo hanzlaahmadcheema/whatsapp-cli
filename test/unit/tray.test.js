@@ -42,17 +42,29 @@ test("tray state mapping maps all daemon states accurately", () => {
 });
 
 test("daemon singleton enforcement detects existing running daemon", () => {
-  const existing = daemonStore.read();
-  assert.ok(existing, "daemon store should exist");
-  assert.ok(existing.pid, "daemon pid should be present");
-
-  // Calling process.kill(pid, 0) should succeed on living daemon
-  let isAlive = false;
+  // Self-contained: point the store at a temp file holding this process's
+  // own pid (guaranteed alive), instead of depending on a real daemon.
+  const os = require("os");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-tray-test-"));
+  const orig = require("../../src/config/paths").paths.daemonFile;
+  require("../../src/config/paths").paths.daemonFile = path.join(tmpDir, "daemon.json");
   try {
-    process.kill(existing.pid, 0);
-    isAlive = true;
-  } catch (_) {}
-  assert.equal(isAlive, true, "existing daemon PID is alive");
+    daemonStore.write({ pid: process.pid, port: 9999, token: "tok" });
+    const existing = daemonStore.read();
+    assert.ok(existing, "daemon store should exist");
+    assert.ok(existing.pid, "daemon pid should be present");
+
+    // Calling process.kill(pid, 0) should succeed on living daemon
+    let isAlive = false;
+    try {
+      process.kill(existing.pid, 0);
+      isAlive = true;
+    } catch (_) {}
+    assert.equal(isAlive, true, "existing daemon PID is alive");
+  } finally {
+    require("../../src/config/paths").paths.daemonFile = orig;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("daemon crash detection identifies dead PID", () => {

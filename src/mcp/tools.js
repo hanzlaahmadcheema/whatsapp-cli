@@ -131,16 +131,20 @@ function registerTools(server, client) {
   // 5. Send Message Tool
   server.tool(
     "whatsapp_send_message",
-    "Send a WhatsApp text message to a contact phone number, contact JID, group JID, or 'me'.",
+    "Send a WhatsApp text message to a contact phone number, contact JID, group JID, or 'me'. Pass quotedMessageId to send it as a quote-reply to a specific message.",
     {
       target: z
         .string()
         .describe("Recipient phone number (e.g. '15551234567'), contact JID, group JID, or 'me'"),
       message: z.string().describe("Message text to send"),
+      quotedMessageId: z
+        .string()
+        .optional()
+        .describe("Optional serialized ID of the message to quote-reply to (e.g. 'false_15551234567@c.us_3EB0...')"),
     },
-    async ({ target, message }) => {
+    async ({ target, message, quotedMessageId }) => {
       try {
-        const result = await client.sendMessage(target, message);
+        const result = await client.sendMessage(target, message, { quotedMessageId });
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
           isError: false,
@@ -171,6 +175,142 @@ function registerTools(server, client) {
     async ({ target }) => {
       try {
         const result = await client.markSeen(target);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          isError: false,
+        };
+      } catch (err) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // 6b. React to Message Tool
+  server.tool(
+    "whatsapp_react_to_message",
+    "Send a single-emoji reaction to a specific WhatsApp message by its serialized message ID. Pass an empty string as emoji to remove the reaction.",
+    {
+      messageId: z
+        .string()
+        .min(5)
+        .describe("The serialized WhatsApp message ID to react to (e.g. 'false_15551234567@c.us_3EB0...')"),
+      emoji: z
+        .string()
+        .describe("A single emoji to react with (e.g. '👍'). Send an empty string to remove the reaction."),
+    },
+    async ({ messageId, emoji }) => {
+      try {
+        const result = await client.reactToMessage(messageId, emoji);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          isError: false,
+        };
+      } catch (err) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // 6c. Edit Message Tool
+  server.tool(
+    "whatsapp_edit_message",
+    "Edit the text of one of your own previously sent WhatsApp messages by its serialized message ID. Only your own text messages can be edited, within WhatsApp's edit window (1–65,000 characters).",
+    {
+      messageId: z
+        .string()
+        .min(5)
+        .describe("The serialized WhatsApp message ID of your own sent message to edit"),
+      text: z.string().describe("The new message text (1–65,000 characters)"),
+    },
+    async ({ messageId, text }) => {
+      try {
+        const result = await client.editMessage(messageId, text);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          isError: false,
+        };
+      } catch (err) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // 6d. Delete Message Tool
+  server.tool(
+    "whatsapp_delete_message",
+    "Delete a WhatsApp message by its serialized message ID. With forEveryone=true (default) it is revoked for everyone when the message is your own; deleting someone else's message always deletes for you only.",
+    {
+      messageId: z
+        .string()
+        .min(5)
+        .describe("The serialized WhatsApp message ID to delete"),
+      forEveryone: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Delete for everyone (default: true; only honored for your own messages)"),
+    },
+    async ({ messageId, forEveryone }) => {
+      try {
+        const result = await client.deleteMessage(messageId, { forEveryone });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          isError: false,
+        };
+      } catch (err) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // 6e. Mark Single Message Seen Tool — NOT SUPPORTED by whatsapp-web.js
+  // 1.34.7 (only chat-level seen exists). The tool exists so agents get
+  // the documented NOT_SUPPORTED answer instead of guessing; use
+  // whatsapp_mark_seen for the chat-level action.
+  server.tool(
+    "whatsapp_mark_message_seen",
+    "Mark a single WhatsApp message read by its serialized message ID. NOT SUPPORTED by whatsapp-web.js 1.34.7 — only chat-level seen exists (use whatsapp_mark_seen). This tool always reports that limitation.",
+    {
+      messageId: z
+        .string()
+        .min(5)
+        .describe("The serialized WhatsApp message ID to mark seen"),
+    },
+    async ({ messageId }) => {
+      try {
+        const result = await client.markMessageSeen(messageId);
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
           isError: false,

@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Public API mode** (`docs/public-api.md`):
+  - `wa daemon --host 0.0.0.0 --port 3000` (plus `WA_HOST` / `WA_PORT`) to
+    listen publicly; no flags keeps the loopback-only default.
+  - API key management: `WA_API_KEY` env var, `wa token show`, `wa token rotate`.
+  - TLS via `--tls-cert` / `--tls-key` (or `WA_TLS_CERT` / `WA_TLS_KEY`); a
+    half-configured pair fails loudly at startup.
+  - Internet hardening on all routes: per-IP+key rate limiting (60/min,
+    `WA_RATE_LIMIT_PER_MIN`, `429 RATE_LIMITED`), JSON body cap (1 MB,
+    `WA_BODY_LIMIT`; `/send-media` exempt), CORS allowlist
+    (`WA_CORS_ORIGINS`, denied by default).
+  - `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and
+    `Caddyfile.example` (reverse proxy with automatic HTTPS).
+- **Scoped API keys (Phase 4)** (`docs/public-api.md`):
+  - `wa keys create --name <name> --scope read|send|admin` (plaintext
+    printed once), `wa keys list` (never shows key values),
+    `wa keys revoke <id>`, `wa keys rotate <id>` (old key dies
+    immediately); same operations over REST as `GET/POST /keys`,
+    `POST /keys/:id/revoke`, `POST /keys/:id/rotate` (admin only).
+  - Keys stored server-side in `.data/api-keys.json` (mode `0600`) as
+    SHA-256 hashes only; `WA_API_KEY` / the stored daemon token remains
+    the default admin key, and is the only key when no keys file exists.
+  - Scope enforced in middleware on every route: `read` (GET
+    `/health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages`,
+    `/media/*` read, `/queue` read, `/search`, `POST /media/download`),
+    `send` (read plus `POST /send`, `/send-media`, `/chat/seen`,
+    `/messages/:id/react|edit|seen`, `/queue/*`), `admin` (everything,
+    plus key management, `/logout`, `/reconnect`, `/suspend`, `/resume`,
+    `/webhooks/*`, `/media/clean`). Wrong scope is `403 FORBIDDEN_SCOPE`.
+  - Per-key rate limiting: `WA_RATE_LIMIT_PER_MIN` (60) also applied per
+    key id across IPs, on top of the per-IP+key floor; `429 RATE_LIMITED`.
+- **Multi-number sessions (Phase 5)** (`docs/public-api.md`):
+  - Named sessions: `--session <name>` on every `wa` command, or
+    `WA_SESSION=<name>`; the default session is `session` and is
+    unchanged (legacy flat layout). Names must match
+    `^[a-z0-9][a-z0-9_-]{0,31}$`, else `400 INVALID_SESSION`.
+  - Isolation per session: auth `.wwebjs_auth/<name>/`, cache
+    `.wwebjs_cache/<name>/`, data `.data/<name>/` (daemon file, token,
+    keys, messages, delivery, media, queue, webhooks). No session reads
+    another session's auth or token file.
+  - One daemon per number on its own port (`wa daemon --session sales
+    --port 3001`); the assigned port is recorded in
+    `.data/<name>/daemon.json`. `wa login|status|send --session <name>`;
+    one QR scan per number (Settings → Linked Devices per phone).
+  - `wa sessions list` (name, state, number, port, startedAt),
+    `wa sessions stop <name>`, `wa sessions remove <name> --confirm`
+    (logged-out sessions only; deletes the session's auth, cache and
+    data dirs and reports what was deleted).
+  - Every REST endpoint accepts `X-WA-Session: <name>` (omit it for the
+    default session); wrong session is `404 SESSION_NOT_FOUND`. Keys may
+    be bound to a session (`wa keys create … --session <name>`,
+    `POST /keys` with a `session` field) and then only work on it.
+    Still one phone number per daemon process.
+- **Buttons/lists emulation, polls, profile, typing (Phase 7)**
+  (`docs/public-api.md`):
+  - `POST /send` accepts `options` (`{title?, buttons: [{id, label}]}`
+    1–3, or `{title?, list: [{id, title, description?}]}` 1–10) and
+    sends a numbered text message; a reply of `1`, `2`, … (or the label
+    text) in that chat within the option window (10 min,
+    `WA_INTERACTIVE_TIMEOUT_MS`) is normalised to an
+    `interactive_reply` event (`{optionId, label, originalMessageId}`)
+    on SSE and webhooks, and stored with `interactiveReply` in
+    `.data/messages.jsonl`. Malformed options are `400 INVALID_OPTIONS`.
+  - Native buttons/lists are NOT used: whatsapp-web.js 1.34.7 marks its
+    `Buttons`/`List` support deprecated — WhatsApp removed interactive
+    messages from WhatsApp Web for regular accounts — so the emulation
+    is text the user answers by typing (no tappable buttons, free text
+    always possible).
+  - `POST /send-poll` (`{to, question, options: [2–12], allowMultiple?}`)
+    sends a native poll (whatsapp-web.js `Poll`); poll votes are not
+    surfaced by the daemon. `GET /profile` (`{number, name, about}`) and
+    `POST /profile` (`{name?, about?}`) read/update the linked account
+    (`setDisplayName`/`setStatus`). `POST /chat/:id/typing`
+    (`{typing}`) and `POST /chat/:id/recording` drive the native chat
+    state (no-op `200` when the client lacks the method).
+
 ## [1.1.0] - 2026-10-30
 
 ### Added

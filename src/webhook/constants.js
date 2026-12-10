@@ -17,8 +17,18 @@ const WEBHOOK_EVENTS = Object.freeze([
   "message.ack",
   "media.received",
   "message.transcribed",
+  // Phase 7 — an inbound reply ("1", "2", … or the label text) to an
+  // emulated buttons/lists message, normalised to {optionId, label,
+  // originalMessageId} plus the message fields (see docs/public-api.md).
+  "interactive_reply",
   "session.state",
   "session.qr",
+  // Phase 3 — session health alerts (emitted on disconnect, QR required,
+  // reconnect and auth failure; see docs/public-api.md).
+  "session.disconnected",
+  "session.qr_required",
+  "session.reconnected",
+  "session.auth_failure",
   "webhook.test",
 ]);
 

@@ -9,6 +9,8 @@ const {
   isValidNumber,
   isContactJid,
   isGroupJid,
+  isLidJid,
+  canonicalChatKeys,
   shortJid,
 } = require("../../src/ipc/jid");
 
@@ -24,6 +26,27 @@ test("toContactJid preserves an already-formatted contact jid", () => {
 
 test("toJid preserves group jid", () => {
   assert.equal(toJid("1234567890@g.us"), "1234567890@g.us");
+});
+
+// TC-14a: a Linked Identity (@lid) is a distinct chat identity —
+// toJid must return it unchanged, never rewrite it to @c.us.
+test("toJid preserves @lid jid and isLidJid discriminates it", () => {
+  assert.equal(toJid("244410113613956@lid"), "244410113613956@lid");
+  assert.equal(isLidJid("244410113613956@lid"), true);
+  assert.equal(isLidJid("244410113613956@c.us"), false);
+  assert.equal(isLidJid("15551234567@lid"), true);
+});
+
+test("canonicalChatKeys returns @c.us and @lid forms of the same digits", () => {
+  assert.deepEqual(canonicalChatKeys("244410113613956@lid"), [
+    "244410113613956@lid",
+    "244410113613956@c.us",
+  ]);
+  assert.deepEqual(canonicalChatKeys("244410113613956@c.us"), [
+    "244410113613956@c.us",
+    "244410113613956@lid",
+  ]);
+  assert.deepEqual(canonicalChatKeys("1234567890@g.us"), ["1234567890@g.us"]);
 });
 
 test("toContactJid rejects invalid numbers with a helpful message", () => {

@@ -1,0 +1,31 @@
+# whatsapp-cli daemon in public API mode.
+#
+# Usage:
+#   WA_API_KEY=<a-long-random-key> docker compose up -d
+#   # then link the account once:
+#   docker compose exec wa node bin/wa.js login
+#
+# The API key is required (compose refuses to start without it). Keep it
+# secret — anyone with it can send WhatsApp messages as the linked account.
+# The daemon listens on 0.0.0.0:3000 inside the container; only expose that
+# port publicly behind HTTPS (see docs/public-api.md, Caddy section).
+
+services:
+  wa:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      WA_HOST: "0.0.0.0"
+      WA_PORT: "3000"
+      WA_API_KEY: "${WA_API_KEY:?WA_API_KEY must be set, e.g. WA_API_KEY=$(openssl rand -hex 32) docker compose up -d}"
+    volumes:
+      # WhatsApp session (QR link once, then it persists here).
+      - wa-auth:/app/.wwebjs_auth
+      # Daemon state, including the stored API key.
+      - wa-data:/app/.data
+    restart: unless-stopped
+
+volumes:
+  wa-auth:
+  wa-data:
