@@ -18,6 +18,10 @@ const ROUTES = Object.freeze({
   // POST /messages/:id/seen (see service.js: not supported by wwebjs 1.34.7).
   // Phase 2 adds GET /messages (replay), GET /messages/:id (one stored
   // message) and GET /messages/:id/status (outbound delivery state).
+  // Phase 3 adds the send queue: GET /queue, GET /queue/:id,
+  // POST /queue/:id/cancel, POST /queue/retry-failed.
+  QUEUE: "/queue",
+  QUEUE_RETRY_FAILED: "/queue/retry-failed",
   MESSAGES: "/messages",
   SEND_MEDIA: "/send-media",
   MEDIA_INFO: "/media/info",
