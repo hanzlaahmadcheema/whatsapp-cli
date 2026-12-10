@@ -1,8 +1,13 @@
 # WhatsApp MCP Tools Reference
 
-This document provides complete parameter schemas, constraints, return structures, and error codes for all 9 tools exposed by the WhatsApp Model Context Protocol (MCP) server.
+This document provides complete parameter schemas, constraints, return structures, and error codes for all 17 tools exposed by the WhatsApp Model Context Protocol (MCP) server.
 
 All tools communicate locally with the background WhatsApp daemon over loopback HTTP and return structured JSON responses.
+
+Count verified against `src/mcp/tools.js` (`registerTools`): 17 `server.tool(...)` registrations. The sections below keep the original documentation numbering for the first 12 tools; tools 13–17 are the ones added in later phases, in code order.
+
+Tool index (code order in `src/mcp/tools.js`):
+1. `whatsapp_get_status` · 2. `whatsapp_list_chats` · 3. `whatsapp_list_contacts` · 4. `whatsapp_get_chat_history` · 5. `whatsapp_send_message` (now with optional `quotedMessageId`) · 6. `whatsapp_mark_seen` · 7. `whatsapp_react_to_message` · 8. `whatsapp_edit_message` · 9. `whatsapp_delete_message` · 10. `whatsapp_mark_message_seen` (NOT SUPPORTED — see §17) · 11. `whatsapp_get_recent_messages` · 12. `whatsapp_send_image` · 13. `whatsapp_send_document` · 14. `whatsapp_get_recent_media` · 15. `whatsapp_download_media` · 16. `whatsapp_get_media_info` · 17. `whatsapp_search`
 
 ---
 
@@ -138,13 +143,14 @@ Fetches recent message history for a specific individual contact, group, or self
 
 ## 5. `whatsapp_send_message`
 
-Sends a plain text message to a recipient.
+Sends a plain text message to a recipient. Pass `quotedMessageId` to send it as a quote-reply to a specific message (Phase 1).
 
 ### Input Schema
 | Field | Type | Required | Constraints | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `target` | string | **Yes** | Non-empty | Recipient phone number, contact JID, group JID, or `'me'` |
 | `message` | string | **Yes** | 1 to 65,000 characters | Message body text to send |
+| `quotedMessageId` | string | No | Serialized message ID, e.g. `false_15551234567@c.us_3EB0...` | Optional serialized ID of the message to quote-reply to. The daemon validates it up front: a malformed or unknown id fails with `INVALID_QUOTED_MESSAGE` and nothing is sent (whatsapp-web.js would otherwise silently send a plain message). |
 
 ### Return Structure
 ```json
@@ -152,9 +158,12 @@ Sends a plain text message to a recipient.
   "ok": true,
   "messageId": "true_15551234567@c.us_3EB0C1A...",
   "to": "15551234567@c.us",
+  "quotedMessageId": "false_15551234567@c.us_3EB0...",
   "timestamp": 1729000020
 }
 ```
+
+`quotedMessageId` is `null` in the return when no quote was requested.
 
 ---
 
@@ -369,6 +378,125 @@ Retrieves attachment metadata for a WhatsApp message without downloading the ful
 
 ---
 
+## 13. `whatsapp_search`
+
+Unified search across messages, incoming media attachments, contacts, and chats, with relevance ranking and natural-language date filtering. (Registered in `src/mcp/tools.js`; previously undocumented — it was the 13th tool in code while this file listed 12.)
+
+### Input Schema
+| Field | Type | Required | Default | Constraints | Description |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `query` | string | No | `null` | Optional | Keywords or a name to search across message text, filenames, captions, senders, and chat titles |
+| `scope` | string | No | `"all"` | `"all"`, `"messages"`, `"media"`, `"contacts"`, `"chats"` | Search scope |
+| `chatId` | string | No | `null` | Phone number, contact JID, or group JID | Constrain the search to one chat |
+| `sender` | string | No | `null` | Name, phone number, or JID | Sender filter |
+| `type` | string | No | `"all"` | `"all"`, `"chat"`, `"text"`, `"image"`, `"document"`, `"doc"`, `"video"`, `"audio"` | Message or media type filter |
+| `since` | string | No | `null` | Natural-language date, e.g. `"yesterday"`, `"last Tuesday"`, `"3 days ago"`, `"YYYY-MM-DD"`, or a range `"date1..date2"` | Start date, interpreted in the Asia/Karachi timezone |
+| `until` | string | No | `null` | Natural-language date, e.g. `"today"`, `"yesterday"`, `"YYYY-MM-DD"` | End date |
+| `limit` | integer | No | `20` | `1` to `100` | Maximum number of results to return |
+| `offset` | integer | No | `0` | `>= 0` | Pagination offset |
+
+### Return Structure
+Returns the daemon `GET /search` result unchanged (JSON): `{ok: true, ...}` with relevance-ranked results for the requested scope. On failure the tool returns `{ok: false, error: {message: "Search failed: ..."}}` with `isError: true`.
+
+---
+
+## 14. `whatsapp_react_to_message`
+
+Sends a single-emoji reaction to a specific WhatsApp message by its serialized message ID. (Phase 1.)
+
+### Input Schema
+| Field | Type | Required | Constraints | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `messageId` | string | **Yes** | Min 5 chars | Serialized WhatsApp message ID to react to (e.g. `false_15551234567@c.us_3EB0...`) |
+| `emoji` | string | **Yes** | A single emoji, or `""` | A single emoji to react with (e.g. `"👍"`). Send an empty string to remove the reaction. |
+
+### Return Structure
+```json
+{
+  "ok": true,
+  "messageId": "false_15551234567@c.us_3EB0...",
+  "emoji": "👍",
+  "removed": false
+}
+```
+
+`removed` is `true` when the reaction was removed with an empty emoji. Errors: `INVALID_REACTION` when `emoji` is not a single emoji, `NOT_FOUND` when the message id is unknown, `NOT_SUPPORTED` when this whatsapp-web.js build has no reaction support, `REACT_FAILED` on a send failure.
+
+---
+
+## 15. `whatsapp_edit_message`
+
+Edits the text of one of your own previously sent WhatsApp messages by its serialized message ID. (Phase 1.)
+
+### Input Schema
+| Field | Type | Required | Constraints | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `messageId` | string | **Yes** | Min 5 chars | Serialized WhatsApp message ID of your own sent message to edit |
+| `text` | string | **Yes** | 1 to 65,000 characters, non-empty | The new message text |
+
+### Return Structure
+```json
+{
+  "ok": true,
+  "messageId": "false_15551234567@c.us_3EB0...",
+  "text": "Corrected text",
+  "editedMessageId": "false_15551234567@c.us_3EB0...",
+  "timestamp": 1729000020
+}
+```
+
+Only your own text messages can be edited, within WhatsApp's edit window. If the message is not editable (someone else's message, or outside the window), the daemon returns `409 NOT_SUPPORTED` — "Message cannot be edited (only your own text messages can be edited, within WhatsApp's edit window)." Other errors: `NOT_FOUND` for an unknown id, `EDIT_FAILED` on a send failure.
+
+---
+
+## 16. `whatsapp_delete_message`
+
+Deletes a WhatsApp message by its serialized message ID. (Phase 1.)
+
+### Input Schema
+| Field | Type | Required | Default | Constraints | Description |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `messageId` | string | **Yes** | — | Min 5 chars | Serialized WhatsApp message ID to delete |
+| `forEveryone` | boolean | No | `true` | Boolean | Delete for everyone. Only honored for your own messages — deleting someone else's message always deletes for you only, and `deletedForEveryone` is never guessed. |
+
+### Return Structure
+```json
+{
+  "ok": true,
+  "messageId": "false_15551234567@c.us_3EB0...",
+  "deletedForEveryone": true
+}
+```
+
+Errors: `NOT_FOUND` for an unknown id, `NOT_SUPPORTED` when this whatsapp-web.js build has no delete support, `DELETE_FAILED` on a failure.
+
+---
+
+## 17. `whatsapp_mark_message_seen`
+
+Marks a single WhatsApp message read by its serialized message ID. **NOT SUPPORTED — this tool always reports the limitation; it never marks anything seen.** (Phase 1.)
+
+### Input Schema
+| Field | Type | Required | Constraints | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `messageId` | string | **Yes** | Min 5 chars | Serialized WhatsApp message ID to mark seen |
+
+### Behaviour
+whatsapp-web.js 1.34.7 only exposes chat-level `Client.sendSeen(chatId)` — there is no per-message seen API to call. The daemon therefore returns `409 NOT_SUPPORTED` with the message "Marking a single message seen is not supported by whatsapp-web.js 1.34.7 (only chat-level seen exists). Use POST /chat/seen to mark the whole chat read." The tool exists so agents get that documented answer instead of guessing or silently marking the whole chat seen. Use `whatsapp_mark_seen` (§8) for the chat-level action.
+
+### Return Structure (on the NOT_SUPPORTED path)
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "NOT_SUPPORTED",
+    "message": "Marking a single message seen is not supported by whatsapp-web.js 1.34.7 (only chat-level seen exists). Use POST /chat/seen to mark the whole chat read."
+  }
+}
+```
+
+---
+
 ## Common Error Codes & Handling
 
 | Error Code / Message | Cause | Corrective Action |
@@ -382,3 +510,7 @@ Retrieves attachment metadata for a WhatsApp message without downloading the ful
 | `File size exceeds the maximum allowed limit` | Image > 16 MB or Document > 100 MB. | Compress or downscale file, or send large images as documents. |
 | `not a supported image format` | Unrecognized image extension/MIME. | Send file via `whatsapp_send_document` instead. |
 | `File is not readable (permission denied)` | Process user lacks read permission (`R_OK`). | Check file filesystem permissions (`chmod +r`). |
+| `INVALID_REACTION` | `emoji` passed to `whatsapp_react_to_message` is not a single emoji. | Send one emoji (e.g. `"👍"`), or an empty string to remove the reaction. |
+| `INVALID_QUOTED_MESSAGE` | `quotedMessageId` passed to `whatsapp_send_message` is malformed or unknown. | Check the serialized message ID; nothing was sent. |
+| `NOT_SUPPORTED` (409) | The requested action is not available in whatsapp-web.js 1.34.7 — e.g. `whatsapp_mark_message_seen` (per-message seen), editing a message that is not your own / outside the edit window, or a client build without reactions/edit/delete. | Use the documented alternative (`whatsapp_mark_seen` for chat-level seen); do not retry the same call. |
+| `REACT_FAILED` / `EDIT_FAILED` / `DELETE_FAILED` | The underlying whatsapp-web.js call failed. | Check the daemon state with `whatsapp_get_status` and retry once; report the message if it persists. |

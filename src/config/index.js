@@ -60,12 +60,17 @@ function listCachedBuilds(cacheDir = paths.cacheDir) {
 }
 
 function buildClientOptions(overrides = {}) {
-  const cacheDir = overrides.cacheDir || paths.cacheDir;
   const sessionName = overrides.sessionName || DEFAULTS.sessionName;
+  // Phase 5: the auth/cache dirs are already session-scoped when the
+  // caller passes them (the daemon does); otherwise resolve them from the
+  // session name so a named session never shares the default profile.
+  const { sessionPaths } = require("./sessions");
+  const sp = sessionPaths(sessionName);
+  const cacheDir = overrides.cacheDir || sp.cacheDir;
   const webVersion = resolveWebVersion(cacheDir, overrides.webVersion);
 
   return {
-    authStrategy: buildAuthStrategy(overrides.authDir || paths.authDir, sessionName),
+    authStrategy: buildAuthStrategy(overrides.authDir || sp.authDir, sessionName),
     puppeteer: buildPuppeteerConfig(),
     webVersion,
     webVersionCache: { type: "local", path: cacheDir },
@@ -78,13 +83,13 @@ function buildClientOptions(overrides = {}) {
 
 function buildAuthStrategy(authDir, sessionName) {
   const { LocalAuth } = require("whatsapp-web.js");
-  // Breaking default: the original script used `new LocalAuth()` which stores
-  // under .wwebjs_auth/session. Passing clientId would create session-<id> and
-  // lose the preserved profile. Only set clientId when a custom name is asked.
+  // Phase 5: the auth dir is already session-scoped
+  // (`.wwebjs_auth/` for the default session, `.wwebjs_auth/<name>/` for
+  // a named one), so no clientId is ever set — LocalAuth's default
+  // clientId ("session") stores under `<authDir>/session` in both cases.
+  // (Before Phase 5 a custom name set clientId, which stored the profile
+  // as `.wwebjs_auth/session-<name>`; that layout is superseded.)
   const opts = { dataPath: authDir, rmMaxRetries: 2 };
-  if (sessionName && sessionName !== DEFAULTS.sessionName) {
-    opts.clientId = sessionName;
-  }
   return new LocalAuth(opts);
 }
 

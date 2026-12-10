@@ -120,6 +120,16 @@ const EXCLUDED_WEBHOOK_EVENTS = new Set([
   "session.qr",
 ]);
 
+// Phase 3 — session health alerts. These are the only session.* events
+// that may reach the webhook queue; they are allow-listed in
+// isEventEligible below.
+const SESSION_HEALTH_EVENTS = new Set([
+  "session.disconnected",
+  "session.qr_required",
+  "session.reconnected",
+  "session.auth_failure",
+]);
+
 /**
  * Checks whether an incoming message or broadcast event originated from or targets
  * a WhatsApp Channel (Newsletter), broadcast channel, or status broadcast.
@@ -342,6 +352,13 @@ function isEventEligible(eventType, payload, accountInfo, options = {}) {
     return false;
   }
 
+  // 2b. Phase 3 — session health alerts are eligible as-is: they carry no
+  // message content, so no message-eligibility check applies. (The legacy
+  // "session.state" / "session.qr" types stay excluded above.)
+  if (SESSION_HEALTH_EVENTS.has(eventType)) {
+    return true;
+  }
+
   // 3. Message, media received, and transcribed events must pass message eligibility
   if (
     eventType === "message.received" ||
@@ -353,6 +370,15 @@ function isEventEligible(eventType, payload, accountInfo, options = {}) {
     return isIncomingMessageEligible(data, accountInfo, options);
   }
 
+  // 3b. Phase 7 — an interactive reply IS an incoming message (the raw
+  // "2" reply, normalised), so it passes the same eligibility filter as
+  // message.received: outgoing replies never match, and group replies
+  // need the same mention rule as any other group message.
+  if (eventType === "interactive_reply") {
+    const data = payload?.data;
+    if (!data) return false;
+    return isIncomingMessageEligible(data, accountInfo);
+  }
   // 4. Default: reject unknown / unapproved event types
   return false;
 }
@@ -666,6 +692,57 @@ class WebhookBridge {
     // 4. Message Updated: ignored per strict filtering specification
     if (type === "message_updated" || type === "message.updated") {
       this.ingestUpdate(rawEvent);
+      return;
+    }
+
+    // 5. Phase 3 — session health alerts: dispatched to subscribed
+    // webhook endpoints (and already broadcast to SSE subscribers by the
+    // service). The payload keeps the broadcast shape
+    // {state, lastError, timestamp, account} inside `data`.
+    if (SESSION_HEALTH_EVENTS.has(type)) {
+      const timestampMs =
+        typeof rawEvent.timestamp === "number" ? rawEvent.timestamp : Date.now();
+      const payload = createEventPayload({
+        event: type,
+        data: {
+          state: rawEvent.state || null,
+          lastError: rawEvent.lastError || null,
+          timestamp: timestampMs,
+        },
+        account: rawEvent.account || null,
+        timestamp: Math.floor(timestampMs / 1000),
+      });
+      this.dispatchToSubscribers(type, payload);
+      return;
+    }
+
+    // 6. Phase 7 — an inbound reply to an emulated buttons/lists
+    // message, normalised by the service to an `interactive_reply`
+    // broadcast ({optionId, label, originalMessageId} plus the message
+    // summary fields). Dispatched as the webhook event of the same
+    // name; eligibility is the same incoming-message filter as
+    // message.received (see isEventEligible). The raw "2" reply itself
+    // already went out as message.received via the `message` branch
+    // above, so this event is the normalised convenience copy.
+    if (type === "interactive_reply") {
+      const messageId = rawEvent.messageId || rawEvent.id || null;
+      if (!messageId) return;
+      const dedupKey = `interactive_reply:${messageId}`;
+      if (this.isDuplicate(dedupKey)) return;
+      this.markSeen(dedupKey);
+      const timestamp =
+        typeof rawEvent.timestamp === "number"
+          ? rawEvent.timestamp
+          : Math.floor(Date.now() / 1000);
+      const { event: _event, ...data } = rawEvent;
+      const payload = createEventPayload({
+        event: "interactive_reply",
+        data: { ...data, messageId },
+        account: resolveAccountInfo(this, {}),
+        eventId: `evt_irl_${messageId}`,
+        timestamp,
+      });
+      this.dispatchToSubscribers("interactive_reply", payload);
       return;
     }
   }
@@ -1059,6 +1136,7 @@ module.exports = {
   isIncomingMessageEligible,
   isEventEligible,
   resolveAccountInfo,
+  SESSION_HEALTH_EVENTS,
   WebhookBridge,
   CheckpointStore,
   MessageRecoveryCoordinator,

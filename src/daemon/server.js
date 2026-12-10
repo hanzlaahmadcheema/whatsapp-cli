@@ -1,12 +1,22 @@
 "use strict";
 
+const fs = require("fs");
 const http = require("http");
+const https = require("https");
 const { URL } = require("url");
 const { ROUTES, ok, fail, STATE } = require("../ipc/protocol");
 const { generateToken, TOKEN_HEADER } = require("../ipc/token");
 const daemonStore = require("../store/daemon");
 const { handleWebhookRoute } = require("./webhook-routes");
 const { handleTranscriptionRoute } = require("./transcription-routes");
+const {
+  DEFAULTS: PUBLIC_DEFAULTS,
+  RateLimiter,
+  corsHeadersFor,
+  validateTlsConfig,
+} = require("./public-api");
+// Phase 4 — scoped API keys: server-side store, scope map, enforcement.
+const { ApiKeyStore, requiredScope, scopeAllows } = require("./api-keys");
 
 class DaemonServer {
   constructor({
@@ -16,10 +26,24 @@ class DaemonServer {
     token = null,
     webhookDataDir = null,
     transcriptionDataDir = null,
-  }) {
+    tlsCert = null,
+    tlsKey = null,
+    rateLimitPerMin = PUBLIC_DEFAULTS.rateLimitPerMin,
+    bodyLimitBytes = PUBLIC_DEFAULTS.bodyLimitBytes,
+    corsOrigins = PUBLIC_DEFAULTS.corsOrigins,
+    // Phase 4 — injectable for tests; default is the on-disk store at
+    // .data/api-keys.json (created lazily on first key creation).
+    apiKeyStore = null,
+    // Phase 5 — the session this daemon serves (default "session").
+    // Every request is checked against it: the X-WA-Session header must
+    // name this session (or be absent, which means the default session),
+    // and a key bound to a session may only access that session.
+    sessionName = "session",
+  } = {}) {
     this.service = service;
     this.host = host;
     this.port = port;
+    this.sessionName = sessionName;
     this.token = token || generateToken();
     this.server = null;
     this.sseClients = new Set();
@@ -28,10 +52,43 @@ class DaemonServer {
     this._webhookQueue = null;
     this._webhookBridge = null;
     this._transcriptionManager = null;
+    this.tlsCert = tlsCert;
+    this.tlsKey = tlsKey;
+    this.isHttps = Boolean(tlsCert && tlsKey);
+    // Fail loudly at construction when only half of a TLS pair is given.
+    validateTlsConfig({ tlsCert, tlsKey });
+    this.rateLimiter = new RateLimiter(rateLimitPerMin);
+    this.rateLimitPerMin = rateLimitPerMin;
+    // Phase 4 — per-key limiter: one bucket per key id, shared across
+    // IPs, on top of the per-IP+key global limiter above. Both default
+    // to WA_RATE_LIMIT_PER_MIN (60). The default (WA_API_KEY / stored
+    // token) key uses id "default".
+    this.keyRateLimiter = new RateLimiter(rateLimitPerMin);
+    this.apiKeyStore = apiKeyStore || new ApiKeyStore();
+    this.bodyLimitBytes = bodyLimitBytes;
+    this.corsOrigins = Array.isArray(corsOrigins) ? corsOrigins : [];
   }
 
   start() {
-    this.server = http.createServer((req, res) => this.handle(req, res));
+    let server;
+    if (this.isHttps) {
+      let key;
+      let cert;
+      try {
+        key = fs.readFileSync(this.tlsKey);
+      } catch (err) {
+        throw new Error(`TLS key file could not be read (${this.tlsKey}): ${err.message}`);
+      }
+      try {
+        cert = fs.readFileSync(this.tlsCert);
+      } catch (err) {
+        throw new Error(`TLS certificate file could not be read (${this.tlsCert}): ${err.message}`);
+      }
+      server = https.createServer({ key, cert }, (req, res) => this.handle(req, res));
+    } else {
+      server = http.createServer((req, res) => this.handle(req, res));
+    }
+    this.server = server;
     this.attachWebhookBridge();
     this.attachTranscriptionManager();
     return new Promise((resolve, reject) => {
@@ -110,11 +167,81 @@ class DaemonServer {
   }
 
   handle(req, res) {
-    if (!this.authorize(req)) {
+    // 1. Rate limiting applies to every request, authenticated or not, so a
+    // flood cannot starve the daemon before auth is even checked.
+    // req.socket may be absent when handle() is driven directly in tests.
+    const remoteIp = (req.socket && req.socket.remoteAddress) || "unknown";
+    const rateKey = `${remoteIp}:${this.requestToken(req) || ""}`;
+    const rate = this.rateLimiter.check(rateKey);
+    if (!rate.allowed) {
+      res.setHeader("retry-after", String(rate.retryAfterSec));
+      return this.json(
+        res,
+        429,
+        fail(
+          "RATE_LIMITED",
+          `Rate limit exceeded: ${this.rateLimitPerMin} requests per minute per IP and API key. Retry in ${rate.retryAfterSec}s.`
+        )
+      );
+    }
+
+    // 2. CORS preflight: browsers send OPTIONS without credentials, so it is
+    // answered before auth. Only a listed origin gets CORS headers back.
+    const corsHeaders = corsHeadersFor(req.headers.origin, this.corsOrigins);
+    if (req.method === "OPTIONS") {
+      if (corsHeaders) res.writeHead(204, corsHeaders);
+      else res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (corsHeaders) {
+      for (const [name, value] of Object.entries(corsHeaders)) res.setHeader(name, value);
+    }
+
+    // 3. Auth, then Phase 5 session resolution, then per-key rate
+    // limiting, then scope enforcement.
+    // Missing/invalid key -> 401 UNAUTHORIZED (unchanged); a valid key
+    // without the scope for this route -> 403 FORBIDDEN_SCOPE.
+    const auth = this.authenticate(req);
+    if (!auth) {
       return this.json(res, 401, fail("UNAUTHORIZED", "Missing or invalid token"));
     }
     const { pathname } = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     const method = req.method;
+    // Phase 5 — every endpoint accepts an optional X-WA-Session header
+    // (absent means the default session). A malformed name is
+    // 400 INVALID_SESSION; a well-formed name this daemon does not serve
+    // — including a key bound to a different session — is
+    // 404 SESSION_NOT_FOUND. The session check runs before scope
+    // enforcement so a wrong-session request never leaks whether the key
+    // would have had scope for the route.
+    const sessionCheck = this.resolveRequestSession(req, auth);
+    if (!sessionCheck.ok) {
+      return this.json(res, sessionCheck.status, sessionCheck.error);
+    }
+    const keyRate = this.keyRateLimiter.check(`key:${auth.keyId}`);
+    if (!keyRate.allowed) {
+      res.setHeader("retry-after", String(keyRate.retryAfterSec));
+      return this.json(
+        res,
+        429,
+        fail(
+          "RATE_LIMITED",
+          `Rate limit exceeded: ${this.rateLimitPerMin} requests per minute per API key. Retry in ${keyRate.retryAfterSec}s.`
+        )
+      );
+    }
+    const needed = requiredScope(method, pathname);
+    if (needed && !scopeAllows(auth.scope, needed)) {
+      return this.json(
+        res,
+        403,
+        fail(
+          "FORBIDDEN_SCOPE",
+          `This API key has scope "${auth.scope}" but ${method} ${pathname} requires "${needed}".`
+        )
+      );
+    }
 
     if (pathname === ROUTES.HEALTH && method === "GET") {
       return this.json(res, 200, ok({ state: this.service.state }));
@@ -131,8 +258,68 @@ class DaemonServer {
     if (pathname === ROUTES.SEND && method === "POST") {
       return this.withBody(req, res, (body) => this.handleSend(res, body));
     }
+    // Phase 7 — polls: POST /send-poll {to, question, options, allowMultiple?}.
+    if (pathname === ROUTES.SEND_POLL && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleSendPoll(res, body));
+    }
+    // Phase 7 — profile: GET /profile, POST /profile {name?, about?}.
+    if (pathname === ROUTES.PROFILE && method === "GET") {
+      return this.handleProfileGet(res);
+    }
+    if (pathname === ROUTES.PROFILE && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleProfileUpdate(res, body));
+    }
+    // Phase 7 — typing/recording state: POST /chat/:id/typing
+    // {typing} and POST /chat/:id/recording. The :id is a URL-encoded
+    // chat JID. These sit beside the body-based /chat/seen and
+    // /chat/archive routes above (matched by exact pathname, so the
+    // path-id pattern here cannot shadow them).
+    const chatStateRoute = this.matchChatStateRoute(pathname);
+    if (chatStateRoute && method === "POST") {
+      const { id, action } = chatStateRoute;
+      if (action === "typing") {
+        return this.withBody(req, res, (body) => this.handleChatTyping(res, id, body));
+      }
+      return this.handleChatRecording(res, id);
+    }
     if (pathname === ROUTES.SEND_MEDIA && method === "POST") {
-      return this.withBody(req, res, (body) => this.handleSendMedia(res, body));
+      // Media uploads carry base64 payloads and keep their existing (uncapped)
+      // behaviour; the generic JSON body cap does not apply here.
+      return this.withBody(req, res, (body) => this.handleSendMedia(res, body), {
+        maxBytes: Infinity,
+      });
+    }
+    // Phase 6 — audio / voice-note sends: base64 payloads like
+    // /send-media, so the same uncapped body applies (audio ≤ 16 MB,
+    // enforced when the media is loaded).
+    if (pathname === ROUTES.SEND_AUDIO && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleSendAudio(res, body), {
+        maxBytes: Infinity,
+      });
+    }
+    if (pathname === ROUTES.SEND_VOICE_NOTE && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleSendVoiceNote(res, body), {
+        maxBytes: Infinity,
+      });
+    }
+    // Phase 6 — groups: GET /groups (list), GET /groups/:id (detail),
+    // GET /groups/:id/participants, POST /groups/:id/add|remove|
+    // promote|demote. The :id is a URL-encoded group JID (...@g.us).
+    if (pathname === ROUTES.GROUPS && method === "GET") {
+      return this.handleGroupsList(req, res);
+    }
+    const groupRoute = this.matchGroupRoute(pathname);
+    if (groupRoute) {
+      const { id, action } = groupRoute;
+      if (!action && method === "GET") {
+        return this.handleGroupGet(res, id);
+      }
+      if (action === "participants" && method === "GET") {
+        return this.handleGroupParticipants(res, id);
+      }
+      if (["add", "remove", "promote", "demote"].includes(action) && method === "POST") {
+        return this.withBody(req, res, (body) => this.handleGroupAction(res, id, action, body));
+      }
     }
     if (pathname === ROUTES.MEDIA_INFO && method === "GET") {
       return this.handleMediaInfo(req, res);
@@ -186,41 +373,485 @@ class DaemonServer {
       return this.handleResume(res);
     }
 
+    // Phase 4 — scoped API key management (admin only; the scope check
+    // above already rejected non-admin keys). POST /keys returns the
+    // plaintext key exactly once; it is never stored or shown again.
+    if (pathname === ROUTES.KEYS && method === "GET") {
+      return this.handleKeysList(res);
+    }
+    if (pathname === ROUTES.KEYS && method === "POST") {
+      return this.withBody(req, res, (body) => this.handleKeysCreate(res, body));
+    }
+    const keyAction = pathname.match(/^\/keys\/([^/]+)\/(revoke|rotate)$/);
+    if (keyAction && method === "POST") {
+      const keyId = decodeURIComponent(keyAction[1]);
+      if (keyAction[2] === "revoke") return this.handleKeysRevoke(res, keyId);
+      return this.handleKeysRotate(res, keyId);
+    }
+
+    // Phase 3 — send queue: GET /queue, GET /queue/:id,
+    // POST /queue/:id/cancel, POST /queue/retry-failed. The retry-failed
+    // path is matched before the :id pattern, or "retry-failed" would be
+    // read as an id.
+    if (pathname === ROUTES.QUEUE && method === "GET") {
+      return this.handleQueueList(req, res);
+    }
+    if (pathname === ROUTES.QUEUE_RETRY_FAILED && method === "POST") {
+      return this.handleQueueRetryFailed(res);
+    }
+    const queueCancel = pathname.match(/^\/queue\/([^/]+)\/cancel$/);
+    if (queueCancel && method === "POST") {
+      return this.handleQueueCancel(res, decodeURIComponent(queueCancel[1]));
+    }
+    const queueItem = pathname.match(/^\/queue\/([^/]+)$/);
+    if (queueItem && method === "GET") {
+      return this.handleQueueGet(res, decodeURIComponent(queueItem[1]));
+    }
+
+    // Phase 2 — durable replay + delivery status (GET only; the POST /
+    // DELETE actions below are Phase 1). GET /messages lists the durable
+    // store, GET /messages/:id returns one stored message,
+    // GET /messages/:id/status returns outbound delivery state.
+    if (pathname === ROUTES.MESSAGES && method === "GET") {
+      return this.handleMessagesList(req, res);
+    }
+
+    // RESTful message actions (Phase 1): /messages/:id/react|edit|seen,
+    // DELETE /messages/:id. The :id is a URL-encoded serialized message id.
+    const messageAction = this.matchMessageRoute(pathname);
+    if (messageAction) {
+      const { id, action } = messageAction;
+      if (action === "status" && method === "GET") {
+        return this.handleMessageStatus(res, id);
+      }
+      if (!action && method === "GET") {
+        return this.handleMessageGet(res, id);
+      }
+      if (action === "react" && method === "POST") {
+        return this.withBody(req, res, (body) => this.handleMessageReact(res, id, body));
+      }
+      if (action === "react" && method === "DELETE") {
+        return this.handleMessageReact(res, id, { emoji: "" });
+      }
+      if (action === "edit" && method === "POST") {
+        return this.withBody(req, res, (body) => this.handleMessageEdit(res, id, body));
+      }
+      if (action === "seen" && method === "POST") {
+        return this.handleMessageSeen(res, id);
+      }
+      if (!action && method === "DELETE") {
+        return this.withBody(req, res, (body) => this.handleMessageDelete(req, res, id, body));
+      }
+    }
+
     return this.json(res, 404, fail("NOT_FOUND", `No route for ${method} ${pathname}`));
   }
 
-  authorize(req) {
-    if (req.headers[TOKEN_HEADER] === this.token) {
-      return true;
+  // Phase 7 — matches /chat/:id/typing and /chat/:id/recording.
+  // Returns { id, action } or null. The :id is a URL-encoded chat JID.
+  matchChatStateRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "chat" || parts.length !== 3) return null;
+    if (parts[2] !== "typing" && parts[2] !== "recording") return null;
+    try {
+      return { id: decodeURIComponent(parts[1]), action: parts[2] };
+    } catch {
+      return null;
     }
+  }
+
+  // Matches /messages/:id and /messages/:id/:action (react|edit|seen).
+  // Returns { id, action } or null when the path is not a message route.
+  matchMessageRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "messages" || !parts[1]) return null;
+    if (parts.length === 2) {
+      try {
+        return { id: decodeURIComponent(parts[1]), action: null };
+      } catch {
+        return null;
+      }
+    }
+    if (parts.length === 3) {
+      try {
+        return { id: decodeURIComponent(parts[1]), action: parts[2] };
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // Phase 6 — matches /groups/:id and /groups/:id/:action
+  // (participants|add|remove|promote|demote). Returns { id, action } or
+  // null. The :id is a URL-encoded group JID (...@g.us).
+  matchGroupRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "groups" || !parts[1]) return null;
+    try {
+      const id = decodeURIComponent(parts[1]);
+      if (parts.length === 2) return { id, action: null };
+      if (parts.length === 3) return { id, action: parts[2] };
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  // HTTP status for a service result: validation errors are 400, unknown
+  // ids are 404, everything else that failed (not ready, not supported,
+  // send failures) is 409. The daily send cap is a 429 (Phase 3).
+  resultStatus(result) {
+    if (result.ok) return 200;
+    const code = (result.error && result.error.code) || "";
+    if (code === "BAD_REQUEST" || code.startsWith("INVALID_")) return 400;
+    if (code === "NOT_FOUND") return 404;
+    if (code === "DAILY_CAP_REACHED") return 429;
+    return 409;
+  }
+
+  // The API key presented on this request (x-wa-token header or Bearer
+  // token), or null when none was presented. Used to bucket rate limits.
+  requestToken(req) {
+    if (req.headers[TOKEN_HEADER]) return String(req.headers[TOKEN_HEADER]);
     const auth = req.headers["authorization"];
     if (typeof auth === "string") {
       const match = auth.match(/^Bearer\s+(.+)$/i);
-      if (match && match[1].trim() === this.token) {
-        return true;
+      if (match) return match[1].trim();
+    }
+    return null;
+  }
+
+  // Phase 4 — resolve the presented key to { scope, keyId, session } or
+  // null. The daemon token (WA_API_KEY, or the auto-generated stored
+  // token) is the default admin key (id "default") for backwards
+  // compatibility; it is not bound to any session. Any other key is
+  // looked up in the scoped-key store by SHA-256 hash; a revoked key is
+  // rejected exactly like an unknown one (401). Phase 5: a key record may
+  // carry a `session` binding, returned here so the session check can
+  // enforce it. A successful scoped-key auth also refreshes its
+  // lastUsedAt (throttled inside the store, at most one file write per
+  // minute).
+  authenticate(req) {
+    const presented = this.requestToken(req);
+    if (!presented) return null;
+    if (presented === this.token) {
+      return { scope: "admin", keyId: "default", session: null };
+    }
+    const record = this.apiKeyStore.findByPlaintext(presented);
+    if (!record || record.revoked) return null;
+    this.apiKeyStore.touch(record.id);
+    return { scope: record.scope, keyId: record.id, session: record.session || null };
+  }
+
+  // Phase 5 — resolve the session a request targets from its
+  // X-WA-Session header (absent = the default session) and check it
+  // against this daemon and the authenticated key. Returns
+  // { ok: true, session } or { ok: false, status, error } with the
+  // fail() payload to answer with.
+  resolveRequestSession(req, auth) {
+    const { DEFAULT_SESSION, isValidSessionName } = require("../config/sessions");
+    const raw = req.headers["x-wa-session"];
+    const requested =
+      raw === undefined || raw === null || String(raw).trim() === ""
+        ? DEFAULT_SESSION
+        : String(raw).trim();
+    if (!isValidSessionName(requested)) {
+      return {
+        ok: false,
+        status: 400,
+        error: fail(
+          "INVALID_SESSION",
+          `Invalid session name "${requested}": must match /^[a-z0-9][a-z0-9_-]{0,31}$/ (lowercase letters, digits, _ and -, 1-32 characters).`
+        ),
+      };
+    }
+    if (requested !== this.sessionName) {
+      return {
+        ok: false,
+        status: 404,
+        error: fail(
+          "SESSION_NOT_FOUND",
+          `Session "${requested}" is not served by this daemon (this daemon serves session "${this.sessionName}"). ` +
+            `Each session runs its own daemon on its own port — see \`wa sessions list\`.`
+        ),
+      };
+    }
+    if (auth.session && auth.session !== requested) {
+      return {
+        ok: false,
+        status: 404,
+        error: fail(
+          "SESSION_NOT_FOUND",
+          `This API key is scoped to session "${auth.session}" and cannot access session "${requested}".`
+        ),
+      };
+    }
+    return { ok: true, session: requested };
+  }
+
+  // Phase 4 — scoped API key management handlers (admin only).
+  handleKeysList(res) {
+    const keys = this.apiKeyStore.list();
+    return this.json(res, 200, ok({ count: keys.length, keys }));
+  }
+
+  handleKeysCreate(res, body) {
+    const { name, scope, session } = body || {};
+    // Phase 5: a key may be bound to a session at creation. The binding
+    // must name this daemon's own session — keys for another session are
+    // created on that session's daemon (its keys file is separate).
+    if (session !== undefined && session !== null && String(session) !== "") {
+      const { isValidSessionName } = require("../config/sessions");
+      if (!isValidSessionName(String(session))) {
+        return this.json(
+          res,
+          400,
+          fail(
+            "INVALID_SESSION",
+            `Invalid session name "${session}": must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`
+          )
+        );
+      }
+      if (String(session) !== this.sessionName) {
+        return this.json(
+          res,
+          400,
+          fail(
+            "INVALID_SESSION",
+            `Cannot create a key for session "${session}" on this daemon: this daemon serves session "${this.sessionName}". Create it on that session's daemon instead.`
+          )
+        );
       }
     }
-    return false;
+    try {
+      const { key, plaintext } = this.apiKeyStore.create({ name, scope, session });
+      return this.json(res, 201, ok({ key, plaintext }));
+    } catch (err) {
+      const code = String((err && err.message) || "").includes("Invalid scope")
+        ? "INVALID_SCOPE"
+        : "BAD_REQUEST";
+      return this.json(res, 400, fail(code, err.message));
+    }
+  }
+
+  handleKeysRevoke(res, keyId) {
+    const key = this.apiKeyStore.revoke(keyId);
+    if (!key) {
+      return this.json(res, 404, fail("NOT_FOUND", `No API key with id "${keyId}".`));
+    }
+    return this.json(res, 200, ok({ key }));
+  }
+
+  handleKeysRotate(res, keyId) {
+    try {
+      const result = this.apiKeyStore.rotate(keyId);
+      if (!result) {
+        return this.json(res, 404, fail("NOT_FOUND", `No API key with id "${keyId}".`));
+      }
+      return this.json(res, 200, ok({ key: result.key, plaintext: result.plaintext }));
+    } catch (err) {
+      return this.json(res, 409, fail("KEY_REVOKED", err.message));
+    }
   }
 
   statusPayload() {
     return {
       state: this.service.state,
+      // Phase 5 — which session this daemon serves.
+      session: this.sessionName,
       account: this.service.account,
       lastError: this.service.lastError,
       qr: this.service.latestQr || this.service.controller?.client?.latestQr || null,
+      // Phase 3 — session health: epoch-ms timestamps (null when never).
+      lastDisconnectAt: this.service.lastDisconnectAt || null,
+      lastQrAt: this.service.lastQrAt || null,
+      queueEnabled: typeof this.service.queueEnabled === "function" ? this.service.queueEnabled() : false,
       nodeVersion: process.version,
       appVersion: require("../../package.json").version,
     };
   }
 
   async handleSend(res, body) {
-    const { to, message } = body || {};
+    const { to, message, quotedMessageId, options } = body || {};
     if (!to || !message) {
       return this.json(res, 400, fail("BAD_REQUEST", "`to` and `message` are required"));
     }
-    const result = await this.service.send({ to, body: message });
-    return this.json(res, result.ok ? 200 : 409, result);
+    const result = await this.service.send({ to, body: message, quotedMessageId, options });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /send-poll {to, question, options: [2–12 strings],
+  // allowMultiple?}: native poll via whatsapp-web.js 1.34.7.
+  async handleSendPoll(res, body) {
+    const { to, question, options, allowMultiple } = body || {};
+    if (!to || !question || !options) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`to`, `question` and `options` are required"));
+    }
+    const result = await this.service.sendPoll({ to, question, options, allowMultiple });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — GET /profile: the linked account's {number, name, about}.
+  async handleProfileGet(res) {
+    const result = await this.service.getProfile();
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /profile {name?, about?}: update the display name
+  // and/or about text. At least one field is required.
+  async handleProfileUpdate(res, body) {
+    const { name, about } = body || {};
+    if (name === undefined && about === undefined) {
+      return this.json(res, 400, fail("BAD_REQUEST", "Provide `name` and/or `about` to update."));
+    }
+    const result = await this.service.updateProfile({ name, about });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /chat/:id/typing {typing: true|false}.
+  async handleChatTyping(res, chatId, body) {
+    const { typing } = body || {};
+    if (typeof typing !== "boolean") {
+      return this.json(res, 400, fail("BAD_REQUEST", "`typing` is required and must be true or false."));
+    }
+    const result = await this.service.setTyping({ chatId, typing });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 7 — POST /chat/:id/recording (no body needed).
+  async handleChatRecording(res, chatId) {
+    const result = await this.service.setRecording({ chatId });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageReact(res, messageId, body) {
+    const { emoji } = body || {};
+    // An empty string is a valid emoji value: it removes the reaction.
+    if (typeof emoji !== "string") {
+      return this.json(res, 400, fail("BAD_REQUEST", "`emoji` is required (send an empty string to remove the reaction)"));
+    }
+    const result = await this.service.reactToMessage({ messageId, emoji });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageEdit(res, messageId, body) {
+    const { text } = body || {};
+    if (typeof text !== "string" || !text) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`text` is required (1–65,000 characters)"));
+    }
+    const result = await this.service.editMessage({ messageId, text });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageDelete(req, res, messageId, body) {
+    // forEveryone comes from the JSON body, or the ?forEveryone= query
+    // parameter (DELETE bodies are dropped by some clients/proxies).
+    // Absent from both, the service defaults it to true.
+    let forEveryone;
+    if (body && body.forEveryone !== undefined) {
+      forEveryone = !!body.forEveryone;
+    } else {
+      const qs = new URL(req.url, "http://x").searchParams;
+      const q = qs.get("forEveryone");
+      if (q !== null) forEveryone = q === "true" || q === "1";
+    }
+    const result = await this.service.deleteMessage({ messageId, forEveryone });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  async handleMessageSeen(res, messageId) {
+    const result = await this.service.markMessageSeen({ messageId });
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 2 — replay over the durable inbound store.
+  // GET /messages?since=<unix-seconds>&chatId=<jid>&limit=<1-100, default 50>&offset=
+  // Returns stored messages in timestamp order (oldest first).
+  async handleMessagesList(req, res) {
+    const qs = new URL(req.url, "http://x").searchParams;
+    const sinceRaw = qs.get("since");
+    const chatId = qs.get("chatId") || undefined;
+    let since;
+    if (sinceRaw !== null) {
+      since = Number(sinceRaw);
+      if (!Number.isFinite(since)) {
+        return this.json(res, 400, fail("BAD_REQUEST", "`since` must be a unix timestamp in seconds."));
+      }
+    }
+    const limitRaw = qs.get("limit");
+    let limit = limitRaw === null ? 50 : parseInt(limitRaw, 10);
+    if (!Number.isFinite(limit)) limit = 50;
+    limit = Math.max(1, Math.min(limit, 100));
+    const offsetRaw = qs.get("offset");
+    let offset = offsetRaw === null ? 0 : parseInt(offsetRaw, 10);
+    if (!Number.isFinite(offset)) offset = 0;
+    offset = Math.max(0, offset);
+    const result = this.service.getStoredMessages({ since, chatId, limit, offset });
+    return this.json(res, 200, ok(result));
+  }
+
+  // Phase 2 — GET /messages/:id: one stored message, 404 when absent.
+  async handleMessageGet(res, messageId) {
+    const message = this.service.getStoredMessage(messageId);
+    if (!message) {
+      return this.json(res, 404, fail("NOT_FOUND", `Message with ID "${messageId}" was not found in the stored messages.`));
+    }
+    return this.json(res, 200, ok({ message }));
+  }
+
+  // Phase 2 — GET /messages/:id/status: outbound delivery state, 404 when
+  // the id was never sent through this daemon.
+  async handleMessageStatus(res, messageId) {
+    const status = this.service.getDeliveryStatus(messageId);
+    if (!status) {
+      return this.json(res, 404, fail("NOT_FOUND", `No delivery record for message "${messageId}": it was never sent through this daemon.`));
+    }
+    return this.json(res, 200, ok(status));
+  }
+
+  // Phase 3 — GET /queue?status=pending|failed|all (default pending):
+  // pending/processing items with queueId, to, status, queuedAt, attempts.
+  // When queue mode is off the list is empty and enabled is false.
+  async handleQueueList(req, res) {
+    const qs = new URL(req.url, "http://x").searchParams;
+    const status = qs.get("status") || "pending";
+    if (!["pending", "failed", "all", "queued", "processing", "sent", "cancelled"].includes(status)) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`status` must be pending, failed, all, or a single queue status."));
+    }
+    const result = this.service.getQueueItems({ status });
+    return this.json(res, 200, ok(result));
+  }
+
+  // Phase 3 — GET /queue/:id: one queued item, 404 when absent.
+  async handleQueueGet(res, queueId) {
+    if (!this.service.queueEnabled()) {
+      return this.json(res, 409, fail("QUEUE_DISABLED", "Queue mode is not enabled. Start the daemon with --queue or WA_QUEUE_ENABLED=1."));
+    }
+    const item = this.service.getQueueItem(queueId);
+    if (!item) {
+      return this.json(res, 404, fail("NOT_FOUND", `No queued message with id "${queueId}".`));
+    }
+    return this.json(res, 200, ok({ item }));
+  }
+
+  // Phase 3 — POST /queue/:id/cancel: cancel a queued item (409 when it
+  // is already processing, sent, failed or cancelled).
+  async handleQueueCancel(res, queueId) {
+    const result = this.service.cancelQueueItem(queueId);
+    if (!result.ok) {
+      const code = result.error.code;
+      const status = code === "NOT_FOUND" ? 404 : 409;
+      return this.json(res, status, result);
+    }
+    return this.json(res, 200, result);
+  }
+
+  // Phase 3 — POST /queue/retry-failed: reset all failed items to queued.
+  async handleQueueRetryFailed(res) {
+    const result = this.service.retryFailedQueue();
+    if (!result.ok) return this.json(res, 409, result);
+    return this.json(res, 200, result);
   }
 
   async handleSendMedia(res, body) {
@@ -251,6 +882,99 @@ class DaemonServer {
     } catch (err) {
       return this.json(res, 400, fail("INVALID_MEDIA", err && err.message ? err.message : String(err)));
     }
+  }
+
+  // Phase 6 — POST /send-audio {to, filePath|data+base64, mimetype,
+  // filename?, caption?}: send an audio file as audio (not a document).
+  // Audio is capped at 16 MB (MAX_AUDIO_SIZE_BYTES); anything that is
+  // not audio/* is 400 INVALID_MEDIA.
+  async handleSendAudio(res, body) {
+    const { to, filePath, data, mimetype, filename, caption } = body || {};
+    if (!to || (!filePath && !data)) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`to` and either `filePath` or `data` are required"));
+    }
+    try {
+      const { loadMessageMedia } = require("../media");
+      const media = loadMessageMedia({
+        filePath,
+        data,
+        mimetype,
+        filename,
+        isAudio: true,
+      });
+      const result = await this.service.sendAudio({
+        to,
+        media,
+        options: { caption: caption || undefined },
+      });
+      return this.json(res, this.resultStatus(result), result);
+    } catch (err) {
+      return this.json(res, 400, fail("INVALID_MEDIA", err && err.message ? err.message : String(err)));
+    }
+  }
+
+  // Phase 6 — POST /send-voice-note {to, filePath|data+base64}: send
+  // the audio as a voice note (whatsapp-web.js 1.34.7 sendAudioAsVoice).
+  // Voice notes take no caption. The native format is opus in ogg
+  // (audio/ogg); other audio/* is handed to WhatsApp Web's media prep.
+  async handleSendVoiceNote(res, body) {
+    const { to, filePath, data, mimetype, filename } = body || {};
+    if (!to || (!filePath && !data)) {
+      return this.json(res, 400, fail("BAD_REQUEST", "`to` and either `filePath` or `data` are required"));
+    }
+    try {
+      const { loadMessageMedia } = require("../media");
+      const media = loadMessageMedia({
+        filePath,
+        data,
+        mimetype,
+        filename,
+        isAudio: true,
+      });
+      const result = await this.service.sendVoiceNote({ to, media });
+      return this.json(res, this.resultStatus(result), result);
+    } catch (err) {
+      return this.json(res, 400, fail("INVALID_MEDIA", err && err.message ? err.message : String(err)));
+    }
+  }
+
+  // Phase 6 — GET /groups?limit= (default 50, clamped 1–200): groups
+  // only, with {id, name, participantsCount, timestamp, lastMessage}.
+  async handleGroupsList(req, res) {
+    const qs = new URL(req.url, "http://x").searchParams;
+    let limit = parseInt(qs.get("limit") || "50", 10);
+    if (!Number.isFinite(limit)) limit = 50;
+    limit = Math.max(1, Math.min(limit, 200));
+    const groups = await this.service.getGroups({ limit });
+    return this.json(res, 200, ok({ count: groups.length, groups }));
+  }
+
+  // Phase 6 — GET /groups/:id: group detail (404 when the id is not a
+  // group, 400 INVALID_GROUP when the chat exists but is not a group).
+  async handleGroupGet(res, groupId) {
+    const result = await this.service.getGroup(groupId);
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 6 — GET /groups/:id/participants: {id, name, number, isAdmin}
+  // per participant.
+  async handleGroupParticipants(res, groupId) {
+    const result = await this.service.getGroupParticipants(groupId);
+    return this.json(res, this.resultStatus(result), result);
+  }
+
+  // Phase 6 — POST /groups/:id/add|remove|promote|demote
+  // {numbers: []}: membership changes. `numbers` are international
+  // phone numbers (no "+") or @c.us JIDs; the per-participant outcome
+  // is the whatsapp-web.js result, keyed by JID.
+  async handleGroupAction(res, groupId, action, body) {
+    const { numbers } = body || {};
+    let result;
+    if (action === "add") result = await this.service.addGroupParticipants(groupId, numbers);
+    else if (action === "remove") result = await this.service.removeGroupParticipants(groupId, numbers);
+    else if (action === "promote") result = await this.service.promoteGroupParticipants(groupId, numbers);
+    else result = await this.service.demoteGroupParticipants(groupId, numbers);
+    return this.json(res, this.resultStatus(result), result);
   }
 
   async handleMediaInfo(req, res) {
@@ -432,12 +1156,26 @@ class DaemonServer {
     return res;
   }
 
-  withBody(req, res, handler) {
+  // Reads a JSON body, enforcing a size cap (default: the daemon's
+  // bodyLimitBytes). Media uploads pass { maxBytes: Infinity } to keep their
+  // existing behaviour. Oversized bodies get 413 and the stream is cut off.
+  withBody(req, res, handler, { maxBytes = this.bodyLimitBytes } = {}) {
     let data = "";
+    let receivedBytes = 0;
+    let rejected = false;
     req.on("data", (chunk) => {
+      if (rejected) return;
+      receivedBytes += Buffer.byteLength(chunk);
+      if (receivedBytes > maxBytes) {
+        rejected = true;
+        this.json(res, 413, fail("BODY_TOO_LARGE", `Request body exceeds the ${maxBytes} byte limit`));
+        req.destroy();
+        return;
+      }
       data += chunk;
     });
     req.on("end", () => {
+      if (rejected) return;
       try {
         handler(JSON.parse(data || "{}"));
       } catch {

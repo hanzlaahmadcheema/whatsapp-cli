@@ -147,7 +147,13 @@ function extractQuotedMessage(m, contactCache = null) {
     null;
 
   const hasQuoted = Boolean(m.hasQuotedMsg || raw);
-  if (!hasQuoted && !raw) return null;
+  // TC-3: live WhatsApp Web often carries no hydrated quotedMsg at
+  // event time, and hasQuotedMsg itself is derived from that same
+  // field — so a reply whose _data only has quotedStanzaID would
+  // previously return null here and never reach the fallback below.
+  // Check the stanza id independently of hasQuotedMsg.
+  const stanzaIdOnly = !raw && m._data && m._data.quotedStanzaID;
+  if (!hasQuoted && !raw && !stanzaIdOnly) return null;
 
   if (raw) {
     const rawId =
@@ -195,8 +201,11 @@ function extractQuotedMessage(m, contactCache = null) {
     };
   }
 
-  // Fallback when hasQuotedMsg is true but raw data object is not hydrated
-  if (m.hasQuotedMsg) {
+  // Fallback when hasQuotedMsg is true but raw data object is not hydrated,
+  // or when only quotedStanzaID is present (live TC-3 case). The body
+  // stays empty here — forwardMsg hydrates it asynchronously via
+  // getQuotedMessage() when the library offers it (see service.js).
+  if (m.hasQuotedMsg || stanzaIdOnly) {
     const stanzaId = m._data && m._data.quotedStanzaID;
     const participant = m._data && m._data.quotedParticipant;
     const isFromMe = Boolean(participant && participant.startsWith("me"));

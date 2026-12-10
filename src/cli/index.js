@@ -22,7 +22,10 @@ ${pc.bold("Commands:")}
   ${pc.cyan("chat")} <to>            Live stream a specific chat (incoming & outgoing)
   ${pc.cyan("receive")}               Stream incoming messages (Ctrl-C to stop)
   ${pc.cyan("logout")}               Force logout / unlink the device
-  ${pc.cyan("daemon")}               Show daemon state
+  ${pc.cyan("daemon")} [--host <ip>] [--port <n>]  Start the daemon, or show its state
+  ${pc.cyan("token")} <show|rotate>   Manage the daemon API key (x-wa-token)
+  ${pc.cyan("keys")} <create|list|revoke|rotate>  Manage scoped API keys (read/send/admin)
+  ${pc.cyan("sessions")} <list|stop|remove>  Manage named sessions — one WhatsApp number each (Phase 5)
   ${pc.cyan("tui")}                  Launch interactive TUI
   ${pc.cyan("mcp")}                  Start MCP (Model Context Protocol) stdio server
   ${pc.cyan("tray")}                 Manage Linux system tray manager (--foreground, --stop, --status)
@@ -30,6 +33,8 @@ ${pc.bold("Commands:")}
   ${pc.cyan("autostart")} [action]   Manage systemd user service autostart (enable, disable, status)
 
 ${pc.dim("Options:")}
+  ${pc.dim("--session <name>")}      Use a named session instead of the default (Phase 5)
+  ${pc.dim("WA_SESSION=<name>")}    Same, via environment
   ${pc.dim("--help / -h")}           Show this help
 `;
 
@@ -43,6 +48,21 @@ async function run(argv) {
 
   if (!parsed.command || !COMMANDS.has(parsed.command)) {
     process.stderr.write(USAGE);
+    process.exit(2);
+  }
+
+  // Phase 5 — resolve the active session before any handler runs, so
+  // every daemon-file/token/store path the handlers read is that
+  // session's. A malformed --session / WA_SESSION fails here, before
+  // any command can address the wrong number's session.
+  const { resolveSessionName } = require("../config/sessions");
+  try {
+    process.env.WA_SESSION = resolveSessionName({
+      flags: parsed.flags,
+      env: process.env,
+    });
+  } catch (err) {
+    process.stderr.write(`${pc.red("Error:")} ${err.message}\n`);
     process.exit(2);
   }
 

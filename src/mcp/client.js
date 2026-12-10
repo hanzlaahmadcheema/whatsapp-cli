@@ -65,7 +65,9 @@ class WhatsAppMcpClient {
 
     try {
       const url = new URL(ROUTES.RECEIVE, this.base);
-      const req = http.get(url, { headers: { "x-wa-token": this.token } }, (res) => {
+      // Phase 5: name the session, as in transport.request — the MCP
+      // server talks to the daemon for the session in WA_SESSION.
+      const req = http.get(url, { headers: { "x-wa-token": this.token, "x-wa-session": process.env.WA_SESSION || "session" } }, (res) => {
         if (res.statusCode !== 200) {
           this._scheduleSseReconnect();
           return;
@@ -210,7 +212,7 @@ class WhatsAppMcpClient {
     };
   }
 
-  async sendMessage(target, message) {
+  async sendMessage(target, message, { quotedMessageId } = {}) {
     if (!target || typeof target !== "string" || !target.trim()) {
       throw new Error("Recipient target is required.");
     }
@@ -235,12 +237,15 @@ class WhatsAppMcpClient {
       jid = toJid(cleanTarget);
     }
 
+    const payload = { to: jid, message: message.trim() };
+    if (quotedMessageId) payload.quotedMessageId = String(quotedMessageId).trim();
+
     const res = await request(
       base,
       token,
       "POST",
       ROUTES.SEND,
-      { to: jid, message: message.trim() },
+      payload,
       { timeout: 20000 }
     );
 
@@ -257,8 +262,105 @@ class WhatsAppMcpClient {
       ok: true,
       messageId: res.messageId,
       to: res.to,
+      quotedMessageId: res.quotedMessageId || null,
       timestamp: res.timestamp,
     };
+  }
+
+  async reactToMessage(messageId, emoji) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+      throw new Error("Valid message ID is required to react to a message.");
+    }
+    if (typeof emoji !== "string") {
+      throw new Error("Emoji must be a single emoji string (empty string removes the reaction).");
+    }
+
+    const { base, token } = await this.getConnection();
+    const res = await request(
+      base,
+      token,
+      "POST",
+      `${ROUTES.MESSAGES}/${encodeURIComponent(messageId.trim())}/react`,
+      { emoji },
+      { timeout: 20000 }
+    );
+    if (!res.ok) {
+      throw new Error(`React failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+    return { ok: true, messageId: res.messageId, emoji: res.emoji, removed: res.removed };
+  }
+
+  async editMessage(messageId, text) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+      throw new Error("Valid message ID is required to edit a message.");
+    }
+    if (!text || typeof text !== "string" || !text.trim()) {
+      throw new Error("Edited message text cannot be empty.");
+    }
+
+    const { base, token } = await this.getConnection();
+    const res = await request(
+      base,
+      token,
+      "POST",
+      `${ROUTES.MESSAGES}/${encodeURIComponent(messageId.trim())}/edit`,
+      { text: text.trim() },
+      { timeout: 20000 }
+    );
+    if (!res.ok) {
+      throw new Error(`Edit failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+    return {
+      ok: true,
+      messageId: res.messageId,
+      text: res.text,
+      editedMessageId: res.editedMessageId,
+      timestamp: res.timestamp,
+    };
+  }
+
+  async deleteMessage(messageId, { forEveryone = true } = {}) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+      throw new Error("Valid message ID is required to delete a message.");
+    }
+
+    const { base, token } = await this.getConnection();
+    const res = await request(
+      base,
+      token,
+      "DELETE",
+      `${ROUTES.MESSAGES}/${encodeURIComponent(messageId.trim())}`,
+      { forEveryone: !!forEveryone },
+      { timeout: 20000 }
+    );
+    if (!res.ok) {
+      throw new Error(`Delete failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+    return { ok: true, messageId: res.messageId, deletedForEveryone: res.deletedForEveryone };
+  }
+
+  // Per-message seen is NOT supported by whatsapp-web.js 1.34.7 — the
+  // daemon answers 409 NOT_SUPPORTED (see service.markMessageSeen). This
+  // method exists so the MCP surface reports the limitation instead of
+  // silently marking the whole chat seen.
+  async markMessageSeen(messageId) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+      throw new Error("Valid message ID is required to mark a message seen.");
+    }
+
+    const { base, token } = await this.getConnection();
+    const res = await request(
+      base,
+      token,
+      "POST",
+      `${ROUTES.MESSAGES}/${encodeURIComponent(messageId.trim())}/seen`,
+      null,
+      { timeout: 20000 }
+    );
+    if (!res.ok) {
+      throw new Error(`Mark message seen failed: ${(res.error && res.error.message) || "Unknown error"}`);
+    }
+    return { ok: true, messageId: res.messageId };
   }
 
   async _resolveTargetJid(base, token, target) {

@@ -151,9 +151,48 @@ wa tui                                       # launch interactive terminal UI
 | `wa tray [--foreground]` | Start native Linux StatusNotifierItem system-tray manager |
 | `wa reconnect` | Trigger a controlled session recovery and browser re-probe |
 | `wa autostart [enable\|disable\|status]` | Manage systemd user services for background startup on login |
+| `wa daemon [--host <ip>] [--port <n>]` | Start the daemon in the foreground (or show its state with no flags) |
+| `wa daemon --queue [--send-delay-ms <n>] [--daily-cap <n>]` | Start the daemon with the Phase 3 send queue (paced, anti-ban bulk sending) |
+| `wa token <show\|rotate>` | Show the daemon API key, or rotate it (restart the daemon to apply) |
+| `wa keys <create\|list\|revoke\|rotate>` | Manage scoped API keys — `read`, `send`, or `admin` (Phase 4); plaintext printed once |
+| `wa sessions <list\|stop\|remove>` | Manage named sessions — one WhatsApp number each (Phase 5); every command also accepts `--session <name>` / `WA_SESSION=<name>` |
 | `wa stop` | Gracefully shut down the running background daemon |
 | `wa restart` | Restart the background daemon process |
 | `wa logout` | Force logout and unlink local session credentials |
+
+---
+
+## Public API
+
+The daemon can also run as a key-guarded public API that anyone can call
+from anywhere — no SSH, no tunnel. See the full reference in
+[`docs/public-api.md`](./docs/public-api.md).
+
+```bash
+WA_API_KEY="$(openssl rand -hex 32)" wa daemon --host 0.0.0.0 --port 3000
+
+curl -X POST http://your-host:3000/send \
+  -H "x-wa-token: $WA_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "message": "Hello from the API"}'
+```
+
+Public mode adds: `--host` / `--port` (or `WA_HOST` / `WA_PORT`), API key
+management (`wa token show` / `wa token rotate`, or `WA_API_KEY`), TLS
+(`--tls-cert` / `--tls-key` or `WA_TLS_CERT` / `WA_TLS_KEY`), per-IP+key
+rate limiting (60/min, `WA_RATE_LIMIT_PER_MIN`), a JSON body cap (1 MB,
+`WA_BODY_LIMIT`), and a CORS allowlist (`WA_CORS_ORIGINS`, denied by
+default). A `Dockerfile`, `docker-compose.yml`, and `Caddyfile.example`
+(reverse proxy with automatic HTTPS — the recommended public path) ship in
+the repo root. With no flags and no env vars the daemon stays loopback-only,
+exactly as before. Messages are durably stored under `.data/messages.jsonl`,
+so a restarted client can replay missed messages with
+`GET /messages?since=<unix-seconds>` and check outbound delivery with
+`GET /messages/:id/status`.\n\nPhase 3 adds an opt-in send queue (`wa daemon --queue`, or\n`WA_QUEUE_ENABLED=1`): `POST /send` / `POST /send-media` enqueue and\nanswer `{ok, queued: true, queueId, to, status: "queued", position}`, and\na worker drains the queue one message at a time with a configurable delay\n+ jitter (`WA_SEND_DELAY_MS` 2000, `WA_SEND_JITTER_MS` 1000), a\nper-contact cooldown (`WA_PER_CONTACT_COOLDOWN_MS` 30000) and an optional\ndaily cap (`WA_DAILY_CAP`, 0 = unlimited, 429 `DAILY_CAP_REACHED` past\nit). Queue endpoints: `GET /queue`, `GET /queue/:id`,\n`POST /queue/:id/cancel`, `POST /queue/retry-failed` (failed sends retry\nwith exponential backoff, max 3 attempts). Session health is pushed, not\npolled: `session.disconnected`, `session.qr_required`,\n`session.reconnected` and `session.auth_failure` events go to SSE and to\nsubscribed webhook endpoints, each with `{state, lastError, timestamp,\naccount}`; `GET /status` also gains `lastDisconnectAt`, `lastQrAt` and\n`queueEnabled`.
+Phase 4 adds scoped API keys (`wa keys create --name <name> --scope read|send|admin`, or `POST /keys`): a `read` key can only read, a `send` key can read and send, an `admin` key can do everything (the default `WA_API_KEY` / stored token stays full admin). Keys are stored server-side in `.data/api-keys.json` (mode `0600`) as SHA-256 hashes only — the plaintext is printed once at creation or rotation and never again. Wrong scope answers `403 FORBIDDEN_SCOPE`; a revoked key answers `401`. `WA_RATE_LIMIT_PER_MIN` (60) is also applied per key id, shared across IPs, on top of the per-IP+key floor. Keys are bearer credentials: use HTTPS (TLS or Caddy) in public mode, never plain HTTP.
+Phase 5 adds multi-number sessions: `--session <name>` / `WA_SESSION=<name>` (default `session`, unchanged) runs a named session with its own daemon on its own port, its own auth dir (`.wwebjs_auth/<name>/`), cache (`.wwebjs_cache/<name>/`) and data dir (`.data/<name>/` — daemon file, token, keys, messages, media, queue). `wa daemon --session sales --port 3001`, `wa login --session sales` (one QR scan per number), `wa sessions list|stop|remove` (remove needs the session logged out first plus `--confirm`, and reports what was deleted). Every REST endpoint accepts an optional `X-WA-Session: <name>` header (omit it for the default session); a wrong session answers `404 SESSION_NOT_FOUND`, a malformed name `400 INVALID_SESSION`. A key may be bound to a session (`wa keys create … --session sales` or `POST /keys` with a `session` field) and then only works on that session. Still one phone number per daemon process.
+Phase 6 adds audio/voice notes, groups and REST search: `POST /send-audio` (`{to, filePath|data+base64, mimetype, filename?, caption?}`, audio ≤ 16 MB) and `POST /send-voice-note` (`{to, filePath|data+base64}`, opus/ogg preferred, sent via whatsapp-web.js `sendAudioAsVoice` — natively supported, never silently a document); `GET /groups?limit=`, `GET /groups/:id`, `GET /groups/:id/participants` (`{id, name, number, isAdmin}`) and `POST /groups/:id/add|remove|promote|demote` (`{numbers: []}`), with group-JID sending via `POST /send` unchanged; `GET /search?query=&scope=all|messages|media|contacts|chats&chatId=&sender=&type=&since=&until=&limit=&offset=` over REST, plus `GET /contacts?name=` and `GET /chats?limit=` in the same shapes as the MCP tools. Media endpoints are verified under scoped keys (`/send-media` send, `/media/info|recent|stats` and `POST /media/download` read, `/media/clean` admin-only).
+Phase 7 adds buttons/lists emulation, polls, profile and typing: `POST /send` accepts optional `options` (`{title?, buttons: [{id, label}]}` 1–3, or `{title?, list: [{id, title, description?}]}` 1–10) and sends a numbered text message; an inbound reply of `1`, `2`, … (or the label text) in that chat within the option window (10 min, `WA_INTERACTIVE_TIMEOUT_MS`) arrives as an `interactive_reply` event (`{optionId, label, originalMessageId}` plus the message fields) on SSE and webhooks, and is stored in `.data/messages.jsonl` with `interactiveReply` attached. Native buttons/lists are NOT used: whatsapp-web.js 1.34.7 still ships the `Buttons`/`List` structures but marks them deprecated — WhatsApp removed interactive messages from WhatsApp Web for regular accounts — so the emulation is text the user answers by typing, with no tappable buttons and free text always possible. Polls ARE native: `POST /send-poll` (`{to, question, options: [2–12 strings], allowMultiple?}`) sends a real poll; `GET /profile` (`{number, name, about}`) and `POST /profile` (`{name?, about?}`) read/update the linked account via `setDisplayName`/`setStatus`; `POST /chat/:id/typing` (`{typing}`) and `POST /chat/:id/recording` drive the native chat state (no-op `200` when the client lacks the method). Poll votes are not surfaced by the daemon.
 
 ---
 
@@ -176,7 +215,11 @@ node src/mcp/index.js
 | `whatsapp_list_chats` | List Chats | `limit` (default: 50) | Retrieve recent conversations sorted by latest activity with unread counts. |
 | `whatsapp_list_contacts` | Search Contacts | `name` (optional) | Query address book contacts by display name. |
 | `whatsapp_get_chat_history` | Read History | `target`, `limit` (default: 50) | Fetch past messages for a contact, group JID, or `'me'`. |
-| `whatsapp_send_message` | Send Text | `target`, `message` | Send plain text message (up to 65,000 characters). |
+| `whatsapp_send_message` | Send Text | `target`, `message`, `quotedMessageId` (optional) | Send plain text message (up to 65,000 characters); `quotedMessageId` sends it as a quote-reply to that message. |
+| `whatsapp_react_to_message` | React | `messageId`, `emoji` | React to a message with a single emoji (empty string removes the reaction). |
+| `whatsapp_edit_message` | Edit Message | `messageId`, `text` | Edit one of your own sent text messages (1–65,000 chars, within WhatsApp's edit window). |
+| `whatsapp_delete_message` | Delete Message | `messageId`, `forEveryone` (default: true) | Delete a message; `forEveryone` is honored for your own messages only. |
+| `whatsapp_mark_message_seen` | Mark Message Seen | `messageId` | Per-message seen — NOT SUPPORTED by whatsapp-web.js 1.34.7; always reports that (use `whatsapp_mark_seen` for the chat). |
 | `whatsapp_send_image` | Send Photo | `target`, `filePath`, `caption` | Send an image file up to 16 MB with an optional caption. |
 | `whatsapp_send_document` | Send Document | `target`, `filePath`, `filename`, `caption` | Send any document or binary file up to 100 MB with custom or original filename. |
 | `whatsapp_get_recent_media` | List Incoming Media | `chatId`, `type`, `limit`, `sinceTimestamp` | List recently received photos and documents with message IDs and metadata. |
@@ -340,11 +383,15 @@ npm run patch
 
 ## Security & Privacy
 
-WhatsApp CLI is strictly **local-first**:
+WhatsApp CLI is strictly **local-first** by default:
 - The background daemon listens only on `127.0.0.1`.
 - Authentication tokens are generated randomly per boot with `0600` file permissions.
 - Session credentials and messages are stored on your local disk in `.wwebjs_auth/` and are **never** transmitted to third-party servers.
 - Media paths are strictly validated to prevent directory traversal and reject non-regular files.
+
+Public API mode (`docs/public-api.md`) is the opt-in exception: it binds the
+daemon to `0.0.0.0` behind an API key, with TLS, rate limiting, a body cap,
+and a deny-by-default CORS policy. Never expose it over plain HTTP.
 
 For full security architecture and vulnerability reporting, see [SECURITY.md](./SECURITY.md).
 

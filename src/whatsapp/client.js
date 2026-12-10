@@ -74,8 +74,19 @@ class WhatsAppClient extends EventEmitter {
       this.emit("message", msg);
     });
 
+    // Phase 2: forward the raw client's message_create (own messages too —
+    // whatsapp-web.js only fires `message` for inbound) and message_ack
+    // events so the daemon service can persist inbound messages and track
+    // outbound delivery from the same event bus. whatsapp-web.js 1.34.7
+    // emits both: message_create on every new message, message_ack
+    // (message, ack) with ack 1 sent / 2 delivered / 3 read / 4 played /
+    // -1 error.
     client.on("message_create", (msg) => {
       this.emit("message_create", msg);
+    });
+
+    client.on("message_ack", (msg, ack) => {
+      this.emit("message_ack", msg, ack);
     });
   }
 

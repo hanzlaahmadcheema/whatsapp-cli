@@ -41,6 +41,11 @@ function request(baseUrl, token, method, pathname, body, opts = {}) {
         method,
         headers: {
           [TOKEN_HEADER]: token,
+          // Phase 5: the CLI always names the session it is addressing,
+          // so a named session's daemon (which 404s a header-less request
+          // as the default session) answers it. WA_SESSION is set by the
+          // CLI entry point from --session / WA_SESSION.
+          "x-wa-session": process.env.WA_SESSION || "session",
           ...(body ? { "content-type": "application/json" } : {}),
         },
         timeout: opts.timeout || DEFAULTS.requestTimeoutMs,
