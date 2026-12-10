@@ -129,8 +129,13 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | GET | `/health` | Liveness probe (`{ ok, state }`) |
 | GET | `/status` | Daemon state, linked account, versions |
 | GET | `/login` | SSE stream of QR / login events |
-| POST | `/send` | Send a text message |
+| POST | `/send` | Send a text message (optional `quotedMessageId` for a quote-reply) |
 | POST | `/send-media` | Send an image/document (base64 payload; not subject to the 1 MB JSON cap) |
+| POST | `/messages/:id/react` | React to a message (`{emoji}`; empty string removes it) |
+| DELETE | `/messages/:id/react` | Remove the reaction from a message |
+| POST | `/messages/:id/edit` | Edit one of your own sent messages (`{text}`, 1–65,000 chars) |
+| DELETE | `/messages/:id` | Delete a message (`forEveryone` in body or query, default true) |
+| POST | `/messages/:id/seen` | Mark one message seen — NOT SUPPORTED (see below) |
 | GET | `/chats?limit=50` | Recent chats |
 | GET | `/contacts?name=` | Address book, optionally filtered |
 | GET | `/history?chatId=&limit=50` | Message history for a chat |
@@ -165,6 +170,37 @@ curl -X POST $BASE/send \
   -H "x-wa-token: $KEY" -H "content-type: application/json" \
   -d '{"to": "15551234567@c.us", "message": "Hello from the API"}'
 
+# Quote-reply to a specific message (use its serialized id from /history or /receive).
+# The quoted id must resolve to a real message; an unknown or malformed id
+# returns 400 INVALID_QUOTED_MESSAGE and nothing is sent.
+curl -X POST $BASE/send \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"to": "15551234567@c.us", "message": "Agreed!", "quotedMessageId": "false_15551234567@c.us_3EB0..."}'
+
+# React to a message (single emoji only; empty string removes the reaction)
+curl -X POST $BASE/messages/false_15551234567@c.us_3EB0.../react \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"emoji": "👍"}'
+
+# Remove a reaction
+curl -X DELETE $BASE/messages/false_15551234567@c.us_3EB0.../react \
+  -H "x-wa-token: $KEY"
+
+# Edit one of your own sent messages (own text messages only, within WhatsApp's edit window)
+curl -X POST $BASE/messages/true_15551234567@c.us_3EB0.../edit \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"text": "Corrected text"}'
+
+# Delete a message. forEveryone defaults to true and is honored for your own
+# messages; deleting someone else's message always deletes for you only.
+# forEveryone can also be passed as ?forEveryone=false.
+curl -X DELETE $BASE/messages/true_15551234567@c.us_3EB0... \
+  -H "x-wa-token: $KEY" -H "content-type: application/json" \
+  -d '{"forEveryone": true}'
+
+# Mark ONE message seen — not supported by whatsapp-web.js 1.34.7 (see below);
+# this returns 409 NOT_SUPPORTED. Use POST /chat/seen for chat-level seen.
+
 # Live incoming messages (SSE)
 curl -N $BASE/receive -H "x-wa-token: $KEY"
 
@@ -173,6 +209,79 @@ curl -X POST $BASE/send-media \
   -H "x-wa-token: $KEY" -H "content-type: application/json" \
   -d '{"to": "15551234567@c.us", "data": "data:image/jpeg;base64,/9j/...", "caption": "Hi"}'
 ```
+
+### Message actions — error codes and limits
+
+| Error code | HTTP | When |
+| --- | --- | --- |
+| `INVALID_QUOTED_MESSAGE` | 400 | `quotedMessageId` is malformed or does not resolve to a message. Nothing is sent — the daemon never falls back to a plain message. |
+| `INVALID_REACTION` | 400 | `emoji` is not a single emoji (plain text, two emoji, trailing space). |
+| `BAD_REQUEST` | 400 | Missing `to`/`message`, missing `emoji`, or `text` empty / over 65,000 chars. |
+| `NOT_FOUND` | 404 | The `:id` in `/messages/:id/...` does not resolve to a message. |
+| `NOT_SUPPORTED` | 409 | The action is not possible: editing a message that is not your own editable text (or outside WhatsApp's edit window), or `POST /messages/:id/seen`. |
+| `NOT_READY` | 409 | The daemon is not `ready` yet. |
+
+Response shapes: quote-reply returns the usual `/send` shape
+`{ok, to, messageId, timestamp, quotedMessageId}`; react returns
+`{ok, messageId, emoji, removed}`; edit returns
+`{ok, messageId, text, editedMessageId, timestamp}`; delete returns
+`{ok, messageId, deletedForEveryone}`.
+
+#### What whatsapp-web.js 1.34.7 cannot do here
+
+- **Per-message seen is not possible.** The library only exposes
+  chat-level `Client.sendSeen(chatId)` — there is no per-message seen API
+  anywhere in 1.34.7 (its injected `sendSeen` calls
+  `WAWebUpdateUnreadChatAction.sendSeen` with no message parameter).
+  `POST /messages/:id/seen` therefore always answers `409 NOT_SUPPORTED`
+  rather than faking it by marking the whole chat seen. Chat-level seen is
+  `POST /chat/seen` (unchanged).
+- **Quote-reply validation is done by the daemon, not the library.** The
+  library's injected `sendMessage` silently sends a plain message when the
+  quoted id is not found, so the daemon resolves the id with
+  `getMessageById` first and refuses with `INVALID_QUOTED_MESSAGE`. The id
+  must resolve in the local message store — a very old message that
+  WhatsApp Web has unloaded may fail validation even though it exists.
+- **Edit only works for your own text messages**, within WhatsApp's edit
+  window (about 15 minutes). Anything else returns `409 NOT_SUPPORTED`.
+- **Delete-for-everyone is only attempted for your own messages.**
+  `deletedForEveryone` reports what the daemon actually attempted, never a
+  guess. Group-admin revoke of someone else's message is not attempted.
+
+#### Inbound quoted messages (verified, unchanged in this phase)
+
+Incoming messages already carry the quoted context in both the SSE
+(`/receive`) stream and the webhook `message.received` / `media.received`
+events, from `messageSummary` / `enrichMessageSummary`
+(`src/conversation/context.js`). Exact shape:
+
+```json
+{
+  "hasQuotedMsg": true,
+  "quotedMsg": {
+    "id": "false_15551234567@c.us_3EB0...",
+    "from": "15551234567@c.us",
+    "fromMe": false,
+    "senderName": "Alice",
+    "body": "Can you review this?",
+    "type": "chat",
+    "hasMedia": false,
+    "mimetype": null,
+    "filename": null
+  }
+}
+```
+
+`hasQuotedMsg` is `false` and `quotedMsg` is `null` when the message is not
+a reply. `from` is `"me"` (and `senderName` `"You"`) when the quoted message
+is your own. `type` is `"chat"` for text, otherwise the message type
+(`"media"` for attachments, `"document"` etc.); `hasMedia` is `true` for
+quoted attachments, with `mimetype`/`filename` filled when known. When the
+quoted data is not hydrated, the fallback shape keeps the same fields with
+`body: ""`, `type: "chat"`, `hasMedia: false`. Webhook privacy settings can
+null out `quotedMsg.body` (`includeContent: false`), `quotedMsg.senderName`
+(`includeSenderName: false`), or `quotedMsg.mimetype`/`filename`
+(`includeMediaMetadata: false`).
 
 ### Hardening behaviour
 
