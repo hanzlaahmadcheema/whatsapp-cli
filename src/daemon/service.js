@@ -173,7 +173,7 @@ class WhatsAppService extends EventEmitter {
       this.broadcast(this._sessionHealthEvent("session.disconnected"));
     });
     const seenMsgIds = new Set();
-    const forwardMsg = (msg) => {
+    const forwardMsg = async (msg) => {
       if (!msg) return;
       const id = (msg.id && (msg.id._serialized || msg.id)) || null;
       if (id) {
@@ -182,6 +182,46 @@ class WhatsAppService extends EventEmitter {
         if (seenMsgIds.size > 1000) {
           const oldest = seenMsgIds.values().next().value;
           seenMsgIds.delete(oldest);
+        }
+      }
+      // TC-3: live WhatsApp Web does not reliably carry a hydrated
+      // quotedMsg at event time — the quoted message is only available
+      // via the async getQuotedMessage(). If this message quotes
+      // another, hydrate it (2s timeout) and attach it in the raw
+      // shape extractQuotedMessage() reads, before building the
+      // summary. A timeout / failure leaves the message unquoted
+      // rather than dropping it.
+      const needsQuote =
+        Boolean(msg.hasQuotedMsg) ||
+        Boolean(msg._data && msg._data.quotedStanzaID);
+      if (needsQuote && typeof msg.getQuotedMessage === "function") {
+        try {
+          const quoted = await Promise.race([
+            msg.getQuotedMessage(),
+            new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
+          ]);
+          if (quoted) {
+            const qid = (quoted.id && (quoted.id._serialized || quoted.id)) || null;
+            if (qid) {
+              if (!msg._data) msg._data = {};
+              msg._data.quotedMsg = {
+                id: qid,
+                fromMe: Boolean(quoted.fromMe),
+                from: quoted.from || null,
+                participant: quoted.author || quoted.from || null,
+                notifyName: quoted._notifyName || quoted.notifyName || "",
+                body: quoted.body || quoted.caption || "",
+                caption: quoted.caption || "",
+                type: quoted.type || "chat",
+                hasMedia: Boolean(quoted.hasMedia),
+                mimetype: quoted.mimetype || null,
+                filename: quoted.filename || null,
+              };
+            }
+          }
+        } catch (_) {
+          // Leave unquoted; the stanza-id fallback in
+          // extractQuotedMessage() still yields the quoted id.
         }
       }
       if (this._contactCache && msg._data) {
@@ -605,10 +645,29 @@ class WhatsAppService extends EventEmitter {
         try {
           chatId = require("../ipc/jid").toJid(to);
         } catch (_) {}
+        // TC-14a: register under the target chat plus every alias the
+        // reply may arrive under — the canonical @c.us/@lid forms of
+        // the same digits, and the remote JID carried in the sent
+        // message id (true_<remote>_<hex>), which is the @lid WhatsApp
+        // actually routes the conversation under even when `to` was a
+        // phone number. Without the sent-id alias, a reply in the
+        // @lid chat never finds the entry registered under @c.us.
+        const aliases = [];
+        try {
+          const { canonicalChatKeys } = require("../ipc/jid");
+          for (const key of canonicalChatKeys(chatId)) {
+            if (key !== chatId) aliases.push(key);
+          }
+        } catch (_) {}
+        const sentRemote = /^true_(.+@(?:c\.us|lid|g\.us))_[0-9A-F]+$/.exec(sentId);
+        if (sentRemote && sentRemote[1] !== chatId && !aliases.includes(sentRemote[1])) {
+          aliases.push(sentRemote[1]);
+        }
         try {
           this._interactiveOptions.register(chatId, {
             items: options.items,
             originalMessageId: sentId,
+            aliases,
           });
         } catch (_) {}
       }
@@ -1260,45 +1319,98 @@ class WhatsAppService extends EventEmitter {
     if (!client) {
       return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
     }
-    // Check support before mutating anything, so a missing method can
-    // never leave the profile half-updated.
-    if (name !== undefined && typeof client.setDisplayName !== "function") {
-      return fail("NOT_SUPPORTED", "This client version does not support changing the display name.");
-    }
-    if (about !== undefined && typeof client.setStatus !== "function") {
-      return fail("NOT_SUPPORTED", "This client version does not support changing the about/status text.");
-    }
-    try {
-      // Read the current profile first: the response is the current
-      // values with the requested updates applied. (Re-reading the
-      // name from client.info after setDisplayName would return the
-      // pushname from login time — the library does not refresh it —
-      // so the just-set name would be lost from the response.)
-      const current = await this.getProfile();
-      if (!current.ok) return current;
-      if (name !== undefined) {
-        const couldSet = await this.withClient("setDisplayName", () =>
-          client.setDisplayName(name.trim())
-        );
-        // whatsapp-web.js 1.34.7 setDisplayName returns false when the
-        // connection cannot set the pushname (Conn.canSetMyPushname).
-        if (couldSet === false) {
-          return fail(
-            "NOT_SUPPORTED",
-            "WhatsApp refused the display-name change for this session (the connection cannot set the pushname right now)."
+    // TC-13: name and about are attempted independently and reported
+    // per-field. A refused name must not short-circuit the about
+    // update (and vice versa). The result carries `results: { name?,
+    // about? }` with { ok, code?, message? } per field; `ok` is true
+    // only when every requested field succeeded, and `error` is the
+    // first failure (for callers that only read error.code).
+    const current = await this.getProfile();
+    if (!current.ok) return current;
+    const results = {};
+    if (name !== undefined) {
+      if (typeof client.setDisplayName !== "function") {
+        results.name = {
+          ok: false,
+          code: "NOT_SUPPORTED",
+          message: "This client version does not support changing the display name.",
+        };
+      } else {
+        try {
+          const couldSet = await this.withClient("setDisplayName", () =>
+            client.setDisplayName(name.trim())
           );
+          // whatsapp-web.js 1.34.7 setDisplayName returns false when
+          // the connection cannot set the pushname
+          // (Conn.canSetMyPushname) — a linked-device session cannot
+          // change the pushname; change it on the phone itself.
+          if (couldSet === false) {
+            results.name = {
+              ok: false,
+              code: "NOT_SUPPORTED",
+              message:
+                "WhatsApp refused the display-name change for this session (the connection cannot set the pushname right now). Change the pushname on the phone itself, not via WhatsApp Web.",
+            };
+          } else {
+            results.name = { ok: true };
+            current.name = name.trim();
+            if (this.account) this.account.pushname = name.trim();
+          }
+        } catch (err) {
+          results.name = {
+            ok: false,
+            code: "PROFILE_UPDATE_FAILED",
+            message: String(err && err.message ? err.message : err),
+          };
         }
-        current.name = name.trim();
-        if (this.account) this.account.pushname = name.trim();
       }
-      if (about !== undefined) {
-        await this.withClient("setProfileStatus", () => client.setStatus(about));
-        current.about = about;
-      }
-      return ok({ number: current.number, name: current.name, about: current.about });
-    } catch (err) {
-      return fail("PROFILE_UPDATE_FAILED", String(err && err.message ? err.message : err));
     }
+    if (about !== undefined) {
+      if (typeof client.setStatus !== "function") {
+        results.about = {
+          ok: false,
+          code: "NOT_SUPPORTED",
+          message: "This client version does not support changing the about/status text.",
+        };
+      } else {
+        try {
+          await this.withClient("setProfileStatus", () => client.setStatus(about));
+          results.about = { ok: true };
+          current.about = about;
+        } catch (err) {
+          const message = String(err && err.message ? err.message : err);
+          // TC-13 live: "window.require(...).setMyStatus is not a
+          // function" — WhatsApp Web no longer exposes changing the
+          // about/status text in the current web build. Report that
+          // honestly as NOT_SUPPORTED (like per-message seen), not as
+          // a generic PROFILE_UPDATE_FAILED.
+          if (/setMyStatus is not a function/i.test(message) || /is not a function/i.test(message)) {
+            results.about = {
+              ok: false,
+              code: "NOT_SUPPORTED",
+              message:
+                "WhatsApp Web no longer exposes changing the about/status text in the current web build (setMyStatus is not a function). Change the about text on the phone itself.",
+            };
+          } else {
+            results.about = { ok: false, code: "PROFILE_UPDATE_FAILED", message };
+          }
+        }
+      }
+    }
+    const failed = [results.name, results.about].find((r) => r && !r.ok);
+    if (failed) {
+      // Per-field results at top level (fail() would nest them inside
+      // error); error.code is the first failure for simple callers.
+      return {
+        ok: false,
+        error: { code: failed.code, message: failed.message },
+        number: current.number,
+        name: current.name,
+        about: current.about,
+        results,
+      };
+    }
+    return ok({ number: current.number, name: current.name, about: current.about, results });
   }
 
   // Typing / recording state: natively supported by whatsapp-web.js

@@ -133,6 +133,20 @@ test("extractQuotedMessage handles partially hydrated messages and empty cases",
   assert.equal(extracted.id, "stanza_999");
   assert.equal(extracted.from, "15554445555@c.us");
   assert.equal(extracted.fromMe, false);
+
+  // TC-3 live: hasQuotedMsg is false and no hydrated quotedMsg, but
+  // _data.quotedStanzaID is present — the quoted id must still surface.
+  const stanzaOnly = {
+    hasQuotedMsg: false,
+    _data: {
+      quotedStanzaID: "true_244410113613956@lid_3EB0F1AB",
+      quotedParticipant: "244410113613956@lid",
+    },
+  };
+  const stanzaExtracted = extractQuotedMessage(stanzaOnly, cache);
+  assert.ok(stanzaExtracted);
+  assert.equal(stanzaExtracted.id, "true_244410113613956@lid_3EB0F1AB");
+  assert.equal(stanzaExtracted.from, "244410113613956@lid");
 });
 
 test("enrichMessageSummary produces enriched context for group messages with replies", () => {

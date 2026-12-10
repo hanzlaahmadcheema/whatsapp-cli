@@ -205,6 +205,15 @@ function parseOptionReply(body, items) {
 // message is the one the user is answering). A match consumes the
 // entry: the option window closes once the user has picked. Expired
 // entries never match. `nowFn` is injectable so tests can drive time.
+//
+// Chat identity: a 1:1 conversation may be reported under @c.us or
+// @lid, and the two forms do NOT share digits — a LID is a separate
+// linked-identity id (live TC-14a: sent to 923124706501@c.us, the
+// reply arrived in 244410113613956@lid). So an entry is registered
+// under its primary chat key plus any alias keys the caller supplies
+// (canonical @c.us/@lid forms of the same digits, and the remote JID
+// carried in the sent message id), and a match tries every canonical
+// key of the inbound chatId.
 class PendingOptionsStore {
   constructor({ timeoutMs = DEFAULT_TIMEOUT_MS, nowFn = Date.now } = {}) {
     this.timeoutMs = timeoutMs;
@@ -212,7 +221,7 @@ class PendingOptionsStore {
     this._byChat = new Map();
   }
 
-  register(chatId, { items, originalMessageId }) {
+  register(chatId, { items, originalMessageId, aliases = [] } = {}) {
     if (!chatId || !Array.isArray(items) || items.length === 0) return null;
     const now = this._now();
     const entry = {
@@ -221,9 +230,43 @@ class PendingOptionsStore {
       originalMessageId: originalMessageId || null,
       createdAt: now,
       expiresAt: now + this.timeoutMs,
+      keys: [],
     };
-    this._byChat.set(String(chatId), entry);
+    const keys = [String(chatId)];
+    for (const alias of aliases || []) {
+      if (alias && !keys.includes(String(alias))) keys.push(String(alias));
+    }
+    entry.keys = keys;
+    for (const key of keys) this._byChat.set(key, entry);
     return { ...entry };
+  }
+
+  // Find the live entry for a chat, trying the chatId itself and its
+  // canonical @c.us/@lid equivalents. Returns { key, entry } or null.
+  _find(chatId) {
+    if (!chatId) return null;
+    let canonical = [String(chatId)];
+    try {
+      const { canonicalChatKeys } = require("../ipc/jid");
+      canonical = canonicalChatKeys(chatId);
+    } catch (_) {}
+    for (const key of canonical) {
+      const entry = this._byChat.get(key);
+      if (!entry) continue;
+      if (this._now() > entry.expiresAt) {
+        this._deleteEntry(entry);
+        return null;
+      }
+      return { key, entry };
+    }
+    return null;
+  }
+
+  _deleteEntry(entry) {
+    if (!entry) return;
+    for (const key of entry.keys || []) this._byChat.delete(key);
+    // Fallback: the entry may have been stored before aliases existed.
+    if (entry.chatId) this._byChat.delete(String(entry.chatId));
   }
 
   // Match an inbound body in a chat. Returns
@@ -232,34 +275,31 @@ class PendingOptionsStore {
   // is not an option reply (the entry stays live in that case).
   match(chatId, body) {
     if (!chatId) return null;
-    const entry = this._byChat.get(String(chatId));
-    if (!entry) return null;
-    if (this._now() > entry.expiresAt) {
-      this._byChat.delete(String(chatId));
-      return null;
-    }
+    const found = this._find(chatId);
+    if (!found) return null;
+    const { entry } = found;
     const parsed = parseOptionReply(body, entry.items);
     if (!parsed) return null;
-    this._byChat.delete(String(chatId));
+    this._deleteEntry(entry);
     return { ...parsed, originalMessageId: entry.originalMessageId };
   }
 
   pending(chatId) {
     if (!chatId) return null;
-    const entry = this._byChat.get(String(chatId));
-    if (!entry) return null;
-    if (this._now() > entry.expiresAt) {
-      this._byChat.delete(String(chatId));
-      return null;
-    }
+    const found = this._find(chatId);
+    if (!found) return null;
+    const { entry } = found;
     return { ...entry, items: entry.items.map((item) => ({ ...item })) };
   }
 
   prune(now = this._now()) {
     let removed = 0;
-    for (const [chatId, entry] of this._byChat) {
+    const seen = new Set();
+    for (const entry of this._byChat.values()) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
       if (now > entry.expiresAt) {
-        this._byChat.delete(chatId);
+        this._deleteEntry(entry);
         removed += 1;
       }
     }
@@ -267,7 +307,7 @@ class PendingOptionsStore {
   }
 
   get size() {
-    return this._byChat.size;
+    return new Set(this._byChat.values()).size;
   }
 }
 

@@ -254,8 +254,22 @@ class PersistentMessageStore {
     }
     if (chatId) {
       const target = String(chatId);
+      // TC-14a: a 1:1 chat may be stored under @c.us and queried under
+      // @lid (or vice versa) — match any canonical form of the target.
+      let targets = [target];
+      try {
+        const { canonicalChatKeys } = require("../ipc/jid");
+        targets = canonicalChatKeys(target);
+      } catch (_) {}
+      const targetSet = new Set(targets);
       result = result.filter(
-        (r) => r.chatId === target || r.to === target || r.from === target
+        (r) =>
+          targetSet.has(r.chatId) ||
+          targetSet.has(r.to) ||
+          targetSet.has(r.from) ||
+          // Also match the sent-id remote: a record whose messageId
+          // carries the @lid remote of a @c.us query (and vice versa).
+          (r.messageId && [...targetSet].some((t) => String(r.messageId).includes(t)))
       );
     }
     const total = result.length;

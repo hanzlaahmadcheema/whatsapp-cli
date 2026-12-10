@@ -955,7 +955,11 @@ broadcast on the SSE streams (`/receive`, `/login`) and, for endpoints
 subscribed to `interactive_reply` (or `*`), as a webhook event of the
 same name, subject to the same incoming-message eligibility as
 `message.received` (outgoing never matches; group replies need the
-account to be mentioned, as for any group message). The raw reply is
+account to be mentioned, as for any group message). A 1:1 reply may
+arrive in the sender's `@lid` chat even when the options were sent to
+a phone number — the pending entry is registered under both the
+`@c.us` and `@lid` forms (including the remote JID in the sent
+message id), so the reply still matches. The raw reply is
 still a message: it is also broadcast and stored as a `message` /
 `message.received` event, and its stored record (replayable via
 `GET /messages`) carries `interactiveReply: {optionId, label,
@@ -1004,8 +1008,15 @@ does not return the about text it is `null`, not an error. `POST
 both natively supported by whatsapp-web.js 1.34.7, and returns the
 fresh profile. At least one field is required (`400 BAD_REQUEST`
 otherwise); `name` max 100 chars, `about` max 139 chars (WhatsApp's
-status limit). If WhatsApp refuses the name change for the session,
-the answer is `409 NOT_SUPPORTED` and nothing is updated. `GET
+status limit). Name and about are attempted independently and reported
+per-field in `results` — a refused name does not short-circuit the
+about update. If WhatsApp refuses the name change for the session,
+that field is `409 NOT_SUPPORTED` (a linked-device session cannot
+change the pushname; change it on the phone itself). The about text
+is `409 NOT_SUPPORTED` in the current web build: WhatsApp Web no
+longer exposes `setMyStatus`, so the daemon reports it honestly
+instead of a generic failure — change the about text on the phone
+itself. `GET
 /profile` is `read`-scoped; `POST /profile` is `send`-scoped.
 
 **Typing / recording.** `POST /chat/:id/typing {typing: true|false}`

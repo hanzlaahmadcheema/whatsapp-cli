@@ -45,7 +45,11 @@ ENV PUPPETEER_CACHE_DIR=/app/.cache/puppeteer \
     WA_PORT=3000
 
 COPY package.json package-lock.json ./
+COPY scripts/ ./scripts/
 # Runs the postinstall patch for whatsapp-web.js, same as a local install.
+# scripts/ must be copied BEFORE npm ci: the postinstall step runs
+# `node scripts/wwebjs-patch.js` (TC-15: npm ci failed with
+# "Cannot find module '/app/scripts/wwebjs-patch.js'" when it was not).
 RUN npm ci --omit=dev
 
 COPY . .
