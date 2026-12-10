@@ -47,10 +47,12 @@ function toJid(input) {
 
 // Canonical chat keys for a JID: the JID itself plus, for a 1:1 chat,
 // the same digits under the other 1:1 suffix (@c.us <-> @lid). WhatsApp
-// may report the same conversation under either suffix (the live TC-14a
-// case: options registered under 923124706501@c.us, the "1" reply
-// arrived in 244410113613956@lid — same digits, different suffix —
-// and a reply under either form must find the pending entry). Group
+// may report the same conversation under either suffix, and a reply
+// under either form must find the pending entry. This covers the
+// same-digits case only: the live TC-14a first attempt had different
+// digits (options registered under 923124706501@c.us, the "1" reply
+// arrived in 244410113613956@lid), so that case is covered by the
+// sent-message-id alias in service.js, not by these keys. Group
 // JIDs have no equivalent form.
 function canonicalChatKeys(input) {
   if (!input) return [];
