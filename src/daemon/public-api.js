@@ -4,10 +4,11 @@
 //
 // Everything in this module is about exposing the daemon's existing REST API
 // to the open internet behind an API key, without touching the loopback-only
-// defaults: with no flags and no env vars the daemon behaves exactly as it
-// always has (127.0.0.1, random port, auto-generated token).
+// defaults: with no flags and no env vars the daemon binds to loopback on
+// reserved port 47310 and uses an auto-generated token.
 //
-//   WA_HOST / WA_PORT            listen address (default 127.0.0.1 / random)
+//   WA_HOST / WA_PORT            listen address (default 127.0.0.1 / 47310;
+//                                 named sessions may use their own high port)
 //   WA_API_KEY                   daemon token, overrides the auto-generated one
 //   WA_TLS_CERT / WA_TLS_KEY     PEM files -> serve HTTPS instead of HTTP
 //   WA_RATE_LIMIT_PER_MIN        requests per IP+key per minute (default 60)
@@ -16,7 +17,7 @@
 
 const DEFAULTS = Object.freeze({
   host: "127.0.0.1",
-  port: 0,
+  port: 47310,
   rateLimitPerMin: 60,
   bodyLimitBytes: 1024 * 1024, // 1 MB
   corsOrigins: [],
@@ -61,12 +62,20 @@ function parsePositiveInt(value, fallback, name) {
 
 // Resolve the daemon's listen/API configuration.
 // Precedence: explicit flags > environment variables > defaults.
-function resolvePublicConfig({ flags = {}, env = process.env } = {}) {
+function resolvePublicConfig({ flags = {}, env = process.env, sessionName = "session" } = {}) {
   const host = flags.host || env.WA_HOST || DEFAULTS.host;
   const port = parsePort(
     flags.port !== undefined && flags.port !== null ? flags.port : env.WA_PORT,
     DEFAULTS.port
   );
+  if (port !== DEFAULTS.port) {
+    if (sessionName === "session") {
+      throw new Error(`The default WhatsApp CLI session is fixed to reserved port ${DEFAULTS.port}; custom ports require a named session.`);
+    }
+    if (port < 1024 || [3000, 3001, 47311].includes(port)) {
+      throw new Error(`Port ${port} is reserved for another service or is too low for a named WhatsApp CLI session. Choose a free port from 1024–65535; 3000, 3001, 47310, and 47311 are reserved.`);
+    }
+  }
   const token = env.WA_API_KEY && String(env.WA_API_KEY).trim() !== ""
     ? String(env.WA_API_KEY)
     : null;
@@ -98,12 +107,15 @@ function resolvePublicConfig({ flags = {}, env = process.env } = {}) {
   return config;
 }
 
-function validateTlsConfig({ tlsCert, tlsKey }) {
+function validateTlsConfig({ tlsCert, tlsKey, host }) {
   if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
     throw new Error(
       "TLS misconfiguration: WA_TLS_CERT and WA_TLS_KEY (or --tls-cert and --tls-key) " +
         "must be set together; only one was provided."
     );
+  }
+  if (host === "0.0.0.0" && (!tlsCert || !tlsKey)) {
+    throw new Error("Public bind on 0.0.0.0 requires TLS; set WA_TLS_CERT and WA_TLS_KEY or their --tls-* flags.");
   }
 }
 

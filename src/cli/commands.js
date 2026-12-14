@@ -462,7 +462,7 @@ async function cmdToken(parsed) {
     const d = daemonStore.read();
     const scheme = d && d.tls ? "https" : process.env.WA_TLS_CERT ? "https" : "http";
     const host = (d && d.host) || process.env.WA_HOST || "127.0.0.1";
-    const port = (d && d.port) || process.env.WA_PORT || "(random port — start the daemon first)";
+    const port = (d && d.port) || process.env.WA_PORT || "47310";
     console.log(pair("API key", token));
     console.log(pair("Base URL", `${scheme}://${host}:${port}`));
     if (envKey) console.log(pc.dim("Key comes from WA_API_KEY in the environment."));
@@ -633,7 +633,7 @@ async function cmdSessions(parsed) {
       s.startedAt ? s.startedAt.slice(0, 19).replace("T", " ") : pc.dim("—"),
     ]);
     console.log(table(tableRows) + "\n");
-    console.log(pc.dim("Start a session's daemon with: wa daemon --session <name> --port <n>"));
+    console.log(pc.dim("Start a second session beside the default with: wa daemon --session <name> --host 127.0.0.1 --port 47312"));
     console.log(pc.dim("Link a number with: wa login --session <name>"));
     return;
   }
@@ -860,10 +860,16 @@ async function cmdStop() {
 }
 
 async function cmdRestart() {
+  const daemonState = require("../store/daemon").read();
+  const session = process.env.WA_SESSION || daemonState?.session || "session";
+  if (session !== "session" && !daemonState?.port && !process.env.WA_PORT) {
+    console.error(`${EMOJI.fail} Cannot restart named session ${session}: its original port is unknown. Start it with --port <port>.`);
+    return;
+  }
   await cmdStop();
   await new Promise((r) => setTimeout(r, 1000));
-  const { spawnDetached } = require("../daemon");
-  spawnDetached();
+  const { spawnDetached, restartDaemonArgs } = require("../daemon");
+  spawnDetached(restartDaemonArgs(daemonState, session));
   console.log(`${EMOJI.ok} Restarted WhatsApp daemon.`);
 }
 
@@ -927,6 +933,8 @@ ExecStart=${process.execPath} ${path.join(paths.root, "src/daemon/index.js")} --
 Restart=on-failure
 RestartSec=5s
 Environment=NODE_ENV=production
+Environment=WA_HOST=127.0.0.1
+Environment=WA_PORT=47310
 
 [Install]
 WantedBy=default.target

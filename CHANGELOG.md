@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Public API mode** (`docs/public-api.md`):
-  - `wa daemon --host 0.0.0.0 --port 3000` (plus `WA_HOST` / `WA_PORT`) to
-    listen publicly; no flags keeps the loopback-only default.
+  - `wa daemon --host 0.0.0.0 --port 47310 --tls-cert ... --tls-key ...`
+    (plus `WA_HOST` / `WA_PORT`) to listen publicly; public binds require TLS.
   - API key management: `WA_API_KEY` env var, `wa token show`, `wa token rotate`.
   - TLS via `--tls-cert` / `--tls-key` (or `WA_TLS_CERT` / `WA_TLS_KEY`); a
     half-configured pair fails loudly at startup.
@@ -49,8 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.wwebjs_cache/<name>/`, data `.data/<name>/` (daemon file, token,
     keys, messages, delivery, media, queue, webhooks). No session reads
     another session's auth or token file.
-  - One daemon per number on its own port (`wa daemon --session sales
-    --port 3001`); the assigned port is recorded in
+  - Named sessions share the reserved daemon port (`wa daemon --session sales
+    --port 47310`); run one daemon at a time. The port is recorded in
     `.data/<name>/daemon.json`. `wa login|status|send --session <name>`;
     one QR scan per number (Settings → Linked Devices per phone).
   - `wa sessions list` (name, state, number, port, startedAt),

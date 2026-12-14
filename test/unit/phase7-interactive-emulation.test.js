@@ -29,7 +29,7 @@ const { DaemonServer } = require("../../src/daemon/server");
 const { STATE } = require("../../src/ipc/protocol");
 const { TOKEN_HEADER } = require("../../src/ipc/token");
 const { ApiKeyStore } = require("../../src/daemon/api-keys");
-const { WebhookBridge, DeliveryQueue, createEndpoint } = require("../../src/webhook");
+const { WebhookBridge, DeliveryQueue, createEndpoint, applyPrivacyFilter, isEventEligible } = require("../../src/webhook");
 
 const CONTACT_JID = "15551234567@c.us";
 const NOW = Math.floor(Date.now() / 1000);
@@ -927,6 +927,17 @@ test("phase7 http: POST /send-poll and GET/POST /profile over REST", async (t) =
   assert.equal(pollBody.question, "Lunch?");
   assert.equal(mock.sent[0].content.pollName, "Lunch?");
 
+  const pollId = pollBody.messageId;
+  mock.getMessageById = async () => ({
+    id: { _serialized: pollId }, type: "poll_creation",
+    getPollVotes: async () => [{ voter: CONTACT_JID, selectedOptions: [{ name: "Pizza", localId: 0 }], interractedAtTs: 1234 }],
+  });
+  const votesRes = await fetch(`${base}/polls/votes?${new URLSearchParams({ messageId: pollId })}`, { headers: readHeaders });
+  assert.equal(votesRes.status, 200);
+  assert.deepEqual((await votesRes.json()).votes, [{ voter: CONTACT_JID, selectedOptions: [{ name: "Pizza", localId: 0 }], timestamp: 1234 }]);
+  const forbiddenVotes = await fetch(`${base}/polls/votes?messageId=${encodeURIComponent(pollId)}`);
+  assert.equal(forbiddenVotes.status, 401);
+
   // One option -> 400 BAD_REQUEST.
   const badPoll = await fetch(`${base}/send-poll`, {
     method: "POST",
@@ -976,6 +987,24 @@ test("phase7 http: POST /send-poll and GET/POST /profile over REST", async (t) =
     body: JSON.stringify({ name: "Nope" }),
   });
   assert.equal(forbiddenProfile.status, 403);
+});
+
+test("phase7 poll vote updates normalize object voters and preserve exact serialized JIDs", async (t) => {
+  const { service, mock } = await startTestService(t);
+  const events = [];
+  service.subscribe((event) => events.push(event));
+  mock.emit("vote_update", {
+    parentMessage: { id: { _serialized: "poll-123" } }, voter: { _serialized: CONTACT_JID },
+    selectedOptions: [{ name: "Sushi", localId: 1 }], interractedAtTs: 4567,
+  });
+  mock.emit("vote_update", {
+    parentMessage: { id: { _serialized: "poll-123" } }, voter: "778899@lid",
+    selectedOptions: [{ name: "Sushi", localId: 1 }], interractedAtTs: 4568,
+  });
+  assert.deepEqual(events, [
+    { event: "poll_vote", pollMessageId: "poll-123", voter: CONTACT_JID, selectedOptions: [{ name: "Sushi", localId: 1 }], timestamp: 4567 },
+    { event: "poll_vote", pollMessageId: "poll-123", voter: "778899@lid", selectedOptions: [{ name: "Sushi", localId: 1 }], timestamp: 4568 },
+  ]);
 });
 
 test("phase7 http: POST /chat/:id/typing and /recording over REST", async (t) => {
@@ -1115,4 +1144,53 @@ test("phase7 webhook: interactive_reply dispatches to a subscribed endpoint", as
     originalMessageId: "true_15551234567@c.us_3EB00001",
   });
   assert.equal(captured.length, 1);
+});
+
+test("phase7 webhook: poll_vote delivers exact poll JID and updated selections to subscribers", async (t) => {
+  const dir = tmpDir(t, "wa-phase7-poll-webhook-");
+  const captured = [];
+  const bridge = new WebhookBridge({ queue: { enqueue: (item) => captured.push(item) }, dataDir: dir });
+  createEndpoint({
+    url: "http://127.0.0.1:43891/poll-hook",
+    name: "CRM poll listener",
+    events: ["poll_vote"],
+    privacy: { includeContent: true, includeSenderName: true, includeMediaMetadata: true },
+    security: { allowLocalhost: true, requireHttps: false },
+  }, dir);
+
+  const event = {
+    event: "poll_vote",
+    pollMessageId: "true_244410113613956@lid_3EB0POLL",
+    voter: "244410113613956@lid",
+    selectedOptions: [{ name: "Later", localId: 1 }],
+    timestamp: 1_797_000_000_123,
+  };
+  bridge.handleBroadcastEvent(event);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].eventType, "poll_vote");
+  assert.equal(captured[0].payload.event, "poll_vote");
+  assert.equal(captured[0].payload.data.pollMessageId, event.pollMessageId);
+  assert.equal(captured[0].payload.data.voter, event.voter);
+  assert.deepEqual(captured[0].payload.data.selectedOptions, event.selectedOptions);
+  assert.equal(captured[0].payload.data.timestamp, event.timestamp);
+  assert.equal(captured[0].payload.timestamp, Math.floor(event.timestamp / 1000));
+  assert.equal(isEventEligible("poll_vote", captured[0].payload), true);
+
+  bridge.handleBroadcastEvent(event);
+  assert.equal(captured.length, 1, "an identical event is deduplicated");
+  bridge.handleBroadcastEvent({ ...event, selectedOptions: [{ name: "Soon", localId: 0 }] });
+  assert.equal(captured.length, 2, "a changed selection is delivered even when WhatsApp reuses its timestamp");
+});
+
+test("phase7 poll_vote webhook privacy can redact voter identity and selected choices", () => {
+  const payload = { event: "poll_vote", data: { pollMessageId: "poll-id", voter: "123@c.us", selectedOptions: [{ name: "Yes", localId: 0 }] } };
+  const redacted = applyPrivacyFilter(payload, { includeContent: false, includeSenderName: false });
+  assert.equal(redacted.data.voter, null);
+  assert.deepEqual(redacted.data.selectedOptions, []);
+  assert.equal(redacted.data.voterRedacted, true);
+  assert.equal(redacted.data.contentRedacted, true);
+  assert.equal(payload.data.voter, "123@c.us", "privacy filtering does not mutate the shared source payload");
+  assert.equal(isEventEligible("poll_vote", { event: "poll_vote", data: { pollMessageId: "poll-id", selectedOptions: [{ name: "Yes", localId: 0 }] } }), true);
+  assert.equal(isEventEligible("poll_vote", { event: "poll_vote", data: { pollMessageId: "poll-id", selectedOptions: [{ localId: "bad" }] } }), false);
+  assert.equal(isEventEligible("poll_vote", { event: "poll_vote", data: { pollMessageId: "poll-id", selectedOptions: [{ localId: -1 }] } }), false);
 });

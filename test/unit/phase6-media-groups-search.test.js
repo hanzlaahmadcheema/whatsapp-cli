@@ -98,7 +98,7 @@ function makeMockClient() {
   mock.getChatById = async (id) => {
     if (id === GROUP_ID) return groupChat;
     if (id === CONTACT_JID) return directChat;
-    throw new Error(`Chat ${id} not found`);
+    return null;
   };
   mock.getMessageById = async (id) => ({ id: { _serialized: id }, hasMedia: false });
   return mock;
@@ -240,8 +240,38 @@ test("phase6 groups: getGroups lists groups only, with the documented shape", as
   assert.equal(groups[0].lastMessage, null);
 });
 
+test("phase6 groups: getGroups distinguishes a true empty list from unavailable or invalid data", async (t) => {
+  const { service, mock } = await startTestService(t);
+
+  mock.getChats = async () => [];
+  assert.deepEqual(await service.getGroups(), []);
+
+  service.state = STATE.LINKING;
+  const notReady = await service.getGroups();
+  assert.equal(notReady.ok, false);
+  assert.equal(notReady.error.code, "NOT_READY");
+
+  service.state = STATE.READY;
+  service.controller.client.client = null;
+  const noClient = await service.getGroups();
+  assert.equal(noClient.ok, false);
+  assert.equal(noClient.error.code, "NO_CLIENT");
+
+  service.controller.client.client = mock;
+  mock.getChats = async () => ({ groups: [] });
+  const invalid = await service.getGroups();
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, "INVALID_GROUPS_RESPONSE");
+
+  mock.getChats = async () => { throw new Error("temporary chat fetch failure"); };
+  const unavailable = await service.getGroups();
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error.code, "GROUPS_UNAVAILABLE");
+  assert.doesNotMatch(unavailable.error.message, /temporary chat fetch failure/);
+});
+
 test("phase6 groups: getGroup returns detail; non-group and unknown ids fail", async (t) => {
-  const { service } = await startTestService(t);
+  const { service, mock } = await startTestService(t);
   const detail = await service.getGroup(GROUP_ID);
   assert.equal(detail.ok, true);
   assert.equal(detail.id, GROUP_ID);
@@ -257,10 +287,15 @@ test("phase6 groups: getGroup returns detail; non-group and unknown ids fail", a
   const unknown = await service.getGroup("999999999999999@g.us");
   assert.equal(unknown.ok, false);
   assert.equal(unknown.error.code, "NOT_FOUND");
+
+  mock.getChatById = async () => { throw new Error("temporary lookup failure"); };
+  const unavailable = await service.getGroup(GROUP_ID);
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error.code, "GROUPS_UNAVAILABLE");
 });
 
 test("phase6 groups: getGroupParticipants maps {id, name, number, isAdmin}", async (t) => {
-  const { service } = await startTestService(t);
+  const { service, mock } = await startTestService(t);
   // Populate the contact cache from the client so names resolve (the
   // same path the daemon takes on ready); uncached participants fall
   // back to their number as the name.
@@ -280,6 +315,13 @@ test("phase6 groups: getGroupParticipants maps {id, name, number, isAdmin}", asy
   const unknown = await service.getGroupParticipants("999999999999999@g.us");
   assert.equal(unknown.ok, false);
   assert.equal(unknown.error.code, "NOT_FOUND");
+
+  mock.groupChat.participants = undefined;
+  mock.groupChat.groupMetadata.participants = undefined;
+  const unavailable = await service.getGroupParticipants(GROUP_ID);
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error.code, "GROUP_PARTICIPANTS_UNAVAILABLE");
+  assert.equal(service._groupSummary(mock.groupChat).participantsCount, null);
 });
 
 test("phase6 groups: add/remove/promote/demote resolve numbers and call the GroupChat methods", async (t) => {
@@ -393,7 +435,7 @@ test("phase6 http: POST /send-audio and /send-voice-note work with a send key", 
 // ---------------------------------------------------------------------------
 
 test("phase6 http: group list/detail/participants/actions over REST", async (t) => {
-  const { base, mock, apiKeyStore } = await startTestServer(t);
+  const { base, mock, service, apiKeyStore } = await startTestServer(t);
   const { plaintext: sendKey } = apiKeyStore.create({ name: "sender", scope: "send" });
   const sendHeaders = { "x-wa-token": sendKey, "content-type": "application/json" };
   const { plaintext: readKey } = apiKeyStore.create({ name: "reader", scope: "read" });
@@ -407,11 +449,39 @@ test("phase6 http: group list/detail/participants/actions over REST", async (t) 
   assert.equal(list.groups[0].id, GROUP_ID);
   assert.equal(list.groups[0].participantsCount, 2);
 
+  mock.getChats = async () => [];
+  const emptyListRes = await fetch(`${base}/groups`, { headers: readHeaders });
+  assert.equal(emptyListRes.status, 200);
+  assert.deepEqual((await emptyListRes.json()).groups, []);
+
+  mock.getChats = async () => { throw new Error("temporary chat fetch failure"); };
+  const unavailableRes = await fetch(`${base}/groups`, { headers: readHeaders });
+  assert.equal(unavailableRes.status, 503);
+  assert.equal((await unavailableRes.json()).error.code, "GROUPS_UNAVAILABLE");
+
+  mock.getChats = async () => ({ groups: [] });
+  const invalidRes = await fetch(`${base}/groups`, { headers: readHeaders });
+  assert.equal(invalidRes.status, 502);
+  assert.equal((await invalidRes.json()).error.code, "INVALID_GROUPS_RESPONSE");
+
+  mock.getChats = async () => [mock.groupChat, mock.directChat];
+  service.state = STATE.LINKING;
+  const notReadyRes = await fetch(`${base}/groups`, { headers: readHeaders });
+  assert.equal(notReadyRes.status, 409);
+  assert.equal((await notReadyRes.json()).error.code, "NOT_READY");
+  service.state = STATE.READY;
+
   const detailRes = await fetch(`${base}/groups/${encodeURIComponent(GROUP_ID)}`, { headers: readHeaders });
   assert.equal(detailRes.status, 200);
   const detail = await detailRes.json();
   assert.equal(detail.ok, true);
   assert.equal(detail.description, "A group for testing");
+
+  mock.getChatById = async () => { throw new Error("temporary group lookup failure"); };
+  const detailUnavailableRes = await fetch(`${base}/groups/${encodeURIComponent(GROUP_ID)}`, { headers: readHeaders });
+  assert.equal(detailUnavailableRes.status, 503);
+  assert.equal((await detailUnavailableRes.json()).error.code, "GROUPS_UNAVAILABLE");
+  mock.getChatById = async (id) => id === GROUP_ID ? mock.groupChat : id === CONTACT_JID ? mock.directChat : null;
 
   const partsRes = await fetch(`${base}/groups/${encodeURIComponent(GROUP_ID)}/participants`, { headers: readHeaders });
   assert.equal(partsRes.status, 200);
@@ -420,6 +490,17 @@ test("phase6 http: group list/detail/participants/actions over REST", async (t) 
   assert.equal(parts.count, 2);
   assert.equal(parts.participants[0].number, "15551234567");
   assert.equal(parts.participants[0].isAdmin, true);
+
+  mock.groupChat.participants = undefined;
+  mock.groupChat.groupMetadata.participants = undefined;
+  const participantsUnavailableRes = await fetch(`${base}/groups/${encodeURIComponent(GROUP_ID)}/participants`, { headers: readHeaders });
+  assert.equal(participantsUnavailableRes.status, 503);
+  assert.equal((await participantsUnavailableRes.json()).error.code, "GROUP_PARTICIPANTS_UNAVAILABLE");
+  mock.groupChat.participants = [
+    { id: { _serialized: "15551234567@c.us" }, isAdmin: true, isSuperAdmin: false },
+    { id: { _serialized: "15550001111@c.us" }, isAdmin: false, isSuperAdmin: false },
+  ];
+  mock.groupChat.groupMetadata.participants = mock.groupChat.participants;
 
   // Unknown group -> 404; a 1:1 chat id -> 400 INVALID_GROUP.
   const unknownRes = await fetch(`${base}/groups/${encodeURIComponent("999999999999999@g.us")}`, { headers: readHeaders });

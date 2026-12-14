@@ -3,6 +3,56 @@
 const { z } = require("zod");
 
 function registerTools(server, client) {
+  const publicTool = (name, description, schema, path, method, queryFrom, bodyFrom) => server.tool(name, description, schema, async (args) => {
+    try {
+      const endpoint = typeof path === "function" ? path(args) : path;
+      const result = await client.callPublicApi(endpoint, method, queryFrom(args), bodyFrom(args));
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], isError: false };
+    } catch (err) {
+      return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: { code: err.code || "WHATSAPP_API_ERROR", message: err.message } }, null, 2) }], isError: true };
+    }
+  });
+
+  publicTool("whatsapp_list_groups", "List WhatsApp groups from the daemon public API.", { limit: z.number().int().min(1).max(200).optional() }, "/groups", "GET", ({limit}) => limit ? {limit:String(limit)} : {}, () => undefined);
+  publicTool("whatsapp_get_media_stats", "Read storage statistics for cached WhatsApp media; does not scan arbitrary folders or delete files.", {}, "/media/stats", "GET", () => ({}), () => undefined);
+  publicTool("whatsapp_get_group", "Read group metadata and participants.", { groupId: z.string().min(1) }, ({groupId}) => `/groups/${encodeURIComponent(groupId)}`, "GET", () => ({}), () => undefined);
+  publicTool("whatsapp_get_group_participants", "List members of one exact group JID.", { groupId: z.string().min(1) }, ({groupId}) => `/groups/${encodeURIComponent(groupId)}/participants`, "GET", () => ({}), () => undefined);
+  publicTool("whatsapp_get_message", "Read one stored message by exact serialized ID.", { messageId: z.string().min(1) }, ({messageId}) => `/messages/${encodeURIComponent(messageId)}`, "GET", () => ({}), () => undefined);
+  publicTool("whatsapp_replay_messages", "Read durable messages with optional since, exact chat JID, limit and offset.", { since:z.number().optional(), chatId:z.string().optional(), limit:z.number().int().min(1).max(100).optional(), offset:z.number().int().min(0).optional() }, "/messages", "GET", (a) => Object.fromEntries(Object.entries(a).filter(([,v])=>v!==undefined).map(([k,v])=>[k,String(v)])), () => undefined);
+  publicTool("whatsapp_get_delivery_status", "Get authoritative delivery status for a serialized outbound message ID.", { messageId:z.string().min(1) }, ({messageId})=>`/messages/${encodeURIComponent(messageId)}/status`, "GET",()=>({}),()=>undefined);
+  publicTool("whatsapp_get_poll_votes", "Read votes when supported by the linked WhatsApp Web session; returns NOT_SUPPORTED honestly when unavailable.", { messageId:z.string().min(1) }, "/polls/votes", "GET", ({messageId})=>({messageId}),()=>undefined);
+  publicTool("whatsapp_get_profile", "Read the linked account profile. WhatsApp Web may return NOT_SUPPORTED for profile fields.", {}, "/profile", "GET",()=>({}),()=>undefined);
+  publicTool("whatsapp_set_profile", "Request profile name/about update; preserves upstream NOT_SUPPORTED responses.", { name:z.string().optional(), about:z.string().optional() }, "/profile", "POST",()=>({}),a=>a);
+  publicTool("whatsapp_set_typing", "Set typing state for a chat through the daemon public API.", { chatId:z.string().min(1), typing:z.boolean() }, ({chatId})=>`/chat/${encodeURIComponent(chatId)}/typing`, "POST",()=>({}),({typing})=>({typing}));
+  publicTool("whatsapp_set_recording", "Set recording state for a chat through the daemon public API.", { chatId:z.string().min(1), recording:z.boolean() }, ({chatId})=>`/chat/${encodeURIComponent(chatId)}/recording`, "POST",()=>({}),({recording})=>({recording}));
+  publicTool("whatsapp_get_queue", "List daemon queue items. Reports QUEUE_DISABLED when upstream queue mode is off.", { status:z.enum(["pending","queued","processing","sent","failed","all"]).optional() }, "/queue", "GET",({status})=>status?{status}: {},()=>undefined);
+  publicTool("whatsapp_cancel_queued_message", "Cancel one queued message by queue ID.", { queueId:z.string().min(1) },({queueId})=>`/queue/${encodeURIComponent(queueId)}/cancel`,"POST",()=>({}),()=>({}));
+  publicTool("whatsapp_retry_failed_messages", "Retry failed daemon queue messages.", {},"/queue/retry-failed","POST",()=>({}),()=>({}));
+  publicTool("whatsapp_create_scoped_key", "Create a read/send/admin API key. The secret is returned once by the daemon; handle it securely.", { name:z.string().min(1), scope:z.enum(["read","send","admin"]), session:z.string().optional() },"/keys","POST",()=>({}),a=>a);
+  publicTool("whatsapp_list_scoped_keys", "List API key metadata; secret key material is never returned.", {},"/keys","GET",()=>({}),()=>undefined);
+  publicTool("whatsapp_get_queue_item", "Get one daemon queue item by ID.", { queueId:z.string().min(1) },({queueId})=>`/queue/${encodeURIComponent(queueId)}`,"GET",()=>({}),()=>undefined);
+  publicTool("whatsapp_archive_chat", "Archive or unarchive one exact WhatsApp chat JID.", { chatId:z.string().min(1), archived:z.boolean() },"/chat/archive","POST",()=>({}),a=>({chatId:a.chatId,archived:a.archived}));
+  publicTool("whatsapp_revoke_scoped_key", "Revoke one API key immediately. This cannot be undone; create a replacement key if needed.", { keyId:z.string().min(1) },({keyId})=>`/keys/${encodeURIComponent(keyId)}/revoke`,"POST",()=>({}),()=>({}));
+  publicTool("whatsapp_rotate_scoped_key", "Replace a scoped API key. The new secret is returned only once; update the client environment securely.", { keyId:z.string().min(1) },({keyId})=>`/keys/${encodeURIComponent(keyId)}/rotate`,"POST",()=>({}),()=>({}));
+  publicTool("whatsapp_send_audio", "Send an audio file to a WhatsApp chat. The file path is read by this CLI machine.", { target:z.string().min(1), filePath:z.string().min(1), mimetype:z.string().optional(), filename:z.string().optional(), caption:z.string().optional() },"/send-audio","POST",()=>({}),({target,filePath,mimetype,filename,caption})=>({to:target,filePath,mimetype,filename,caption}));
+  publicTool("whatsapp_send_voice_note", "Send an audio file as a WhatsApp voice note. The file path is read by this CLI machine.", { target:z.string().min(1), filePath:z.string().min(1), mimetype:z.string().optional(), filename:z.string().optional() },"/send-voice-note","POST",()=>({}),({target,filePath,mimetype,filename})=>({to:target,filePath,mimetype,filename}));
+  publicTool("whatsapp_send_poll", "Send a native WhatsApp poll. Vote visibility depends on the linked WhatsApp Web API support.", { target:z.string().min(1), question:z.string().min(1), options:z.array(z.string().min(1)).min(2).max(12), allowMultiple:z.boolean().optional() },"/send-poll","POST",()=>({}),({target,...body})=>({to:target,...body}));
+  server.tool("whatsapp_get_media_content", "Fetch actual media bytes from the daemon and return an image, audio clip, or embedded file resource (up to 16 MB).", { messageId:z.string().min(1) }, async ({messageId}) => {
+    try {
+      const media = await client.getMediaContent(messageId);
+      const metadata = { messageId: media.messageId, filename: media.filename, mimetype: media.mimetype, size: media.size };
+      let attachment;
+      if (media.mimetype.startsWith("image/")) attachment = { type: "image", data: media.data, mimeType: media.mimetype };
+      else if (media.mimetype.startsWith("audio/")) attachment = { type: "audio", data: media.data, mimeType: media.mimetype };
+      else attachment = { type: "resource", resource: { uri: `wa-media://${encodeURIComponent(media.messageId)}`, mimeType: media.mimetype, blob: media.data } };
+      return { content: [{ type: "text", text: JSON.stringify(metadata) }, attachment], isError: false };
+    } catch (err) {
+      return { content: [{ type: "text", text: JSON.stringify({ ok:false, error:{ code:err.code || "MEDIA_DOWNLOAD_FAILED", message:err.message } }) }], isError: true };
+    }
+  });
+  for (const action of ["add", "remove", "promote", "demote"]) {
+    publicTool(`whatsapp_${action}_group_participants`, `${action} participants in one group using whatsapp-cli's public API.`, { groupId:z.string().min(1), numbers:z.array(z.string().min(1)).min(1) },({groupId})=>`/groups/${encodeURIComponent(groupId)}/${action}`,"POST",()=>({}),({numbers})=>({numbers}));
+  }
   // 1. Status Tool
   server.tool(
     "whatsapp_get_status",
@@ -20,7 +70,7 @@ function registerTools(server, client) {
           content: [
             {
               type: "text",
-              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+              text: JSON.stringify({ ok: false, error: { code: err.code || "WHATSAPP_API_ERROR", message: err.message } }, null, 2),
             },
           ],
           isError: true,
@@ -137,14 +187,20 @@ function registerTools(server, client) {
         .string()
         .describe("Recipient phone number (e.g. '15551234567'), contact JID, group JID, or 'me'"),
       message: z.string().describe("Message text to send"),
+      options: z.object({
+        title: z.string().optional(),
+        buttons: z.array(z.object({ id:z.string().min(1), label:z.string().min(1) })).min(1).max(3).optional(),
+        list: z.array(z.object({ id:z.string().min(1), title:z.string().min(1), description:z.string().optional() })).min(1).max(10).optional(),
+      }).optional().describe("Optional numbered-choice interaction; WhatsApp Web receives a plain numbered message and replies are emulated by whatsapp-cli."),
       quotedMessageId: z
         .string()
         .optional()
         .describe("Optional serialized ID of the message to quote-reply to (e.g. 'false_15551234567@c.us_3EB0...')"),
     },
-    async ({ target, message, quotedMessageId }) => {
+    async ({ target, message, quotedMessageId, options }) => {
       try {
-        const result = await client.sendMessage(target, message, { quotedMessageId });
+        const sendOptions = { ...(quotedMessageId ? { quotedMessageId } : {}), ...(options !== undefined ? { options } : {}) };
+        const result = await client.sendMessage(target, message, sendOptions);
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
           isError: false,
@@ -320,7 +376,7 @@ function registerTools(server, client) {
           content: [
             {
               type: "text",
-              text: JSON.stringify({ ok: false, error: { message: err.message } }, null, 2),
+              text: JSON.stringify({ ok: false, error: { code: err.code || "WHATSAPP_API_ERROR", message: err.message } }, null, 2),
             },
           ],
           isError: true,

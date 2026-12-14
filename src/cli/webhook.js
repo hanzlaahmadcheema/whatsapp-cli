@@ -510,6 +510,7 @@ async function webhookRoute(positional, flags) {
           pc.bold("CONTACT"),
           pc.bold("TARGET ENDPOINT"),
           pc.bold("PRIORITY"),
+          pc.bold("EVENTS"),
           pc.bold("STATUS"),
           pc.bold("NAME"),
         ],
@@ -520,6 +521,7 @@ async function webhookRoute(positional, flags) {
           r.rawContact || r.contact,
           r.endpointId,
           String(r.priority || 0),
+          Array.isArray(r.events) ? r.events.join(", ") : "all",
           r.enabled ? pc.green("enabled") : pc.dim("disabled"),
           r.name || pc.dim("-"),
         ]);
@@ -572,7 +574,7 @@ async function webhookRoute(positional, flags) {
 
     if (!contact || !endpointId) {
       console.error(`${EMOJI.fail} ${pc.red("Contact and endpointId are required.")}`);
-      console.error(`Usage: ${pc.cyan("wa webhook route add <contact> <endpointId> [--priority <n>] [--name <str>]")}`);
+      console.error(`Usage: ${pc.cyan("wa webhook route add <contact> <endpointId> [--events <event,event>] [--priority <n>] [--name <str>]")}`);
       process.exit(1);
     }
 
@@ -583,6 +585,7 @@ async function webhookRoute(positional, flags) {
       name: flags.name || null,
       enabled: flags.disabled ? false : true,
     };
+    if (flags.events) payload.events = flags.events.split(",").map((event) => event.trim()).filter(Boolean);
 
     const res = await request(base, token, "POST", routesUrl, payload);
     if (!res.ok) {
@@ -595,6 +598,7 @@ async function webhookRoute(positional, flags) {
     console.log(pair("Rule ID", pc.cyan(rule.id)));
     console.log(pair("Contact", rule.rawContact || rule.contact));
     console.log(pair("Endpoint ID", rule.endpointId));
+    console.log(pair("Events", Array.isArray(rule.events) ? rule.events.join(", ") : "all"));
     console.log(pair("Priority", String(rule.priority)));
     console.log(pair("Status", rule.enabled ? pc.green("enabled") : pc.dim("disabled")));
     console.log("");
@@ -605,7 +609,7 @@ async function webhookRoute(positional, flags) {
     const id = rest[0];
     if (!id) {
       console.error(`${EMOJI.fail} ${pc.red("Rule ID is required.")}`);
-      console.error(`Usage: ${pc.cyan("wa webhook route update <id> [--contact <contact>] [--endpoint <id>] [--priority <n>] [--enable|--disable]")}`);
+      console.error(`Usage: ${pc.cyan("wa webhook route update <id> [--contact <contact>] [--endpoint <id>] [--events <event,event|all>] [--priority <n>] [--enable|--disable]")}`);
       process.exit(1);
     }
 
@@ -614,6 +618,7 @@ async function webhookRoute(positional, flags) {
     if (flags.endpoint || flags.endpointId) payload.endpointId = flags.endpoint || flags.endpointId;
     if (flags.priority !== undefined) payload.priority = parseInt(flags.priority, 10);
     if (flags.name !== undefined) payload.name = flags.name;
+    if (flags.events !== undefined) payload.events = flags.events.toLowerCase() === "all" ? null : flags.events.split(",").map((event) => event.trim()).filter(Boolean);
     if (flags.enable) payload.enabled = true;
     if (flags.disable || flags.disabled) payload.enabled = false;
 
@@ -850,8 +855,8 @@ ${pc.bold("Commands:")}
 
 ${pc.bold("Route Actions:")}
   wa webhook route list                      List all contact rules, endpoint filters, and fallback
-  wa webhook route add <contact> <epId>      Add explicit contact-to-endpoint routing rule
-  wa webhook route update <id> [options]     Update explicit routing rule
+  wa webhook route add <contact> <epId> [--events <list>] Add contact route (optional event filter)
+  wa webhook route update <id> [options]     Update route; --events all removes event filter
   wa webhook route delete <id>               Delete a routing rule
   wa webhook route fallback <epId>           Configure default fallback endpoint
   wa webhook route endpoint <epId>           Configure per-endpoint allowlist & exclusion rules

@@ -4,7 +4,7 @@
 # with automatic HTTPS. Replace wa.example.com with your own domain, point
 # its DNS at this machine, then:
 #
-#   WA_HOST=127.0.0.1 WA_PORT=3000 node src/daemon/index.js --foreground
+#   WA_HOST=127.0.0.1 WA_PORT=47310 node src/daemon/index.js --foreground
 #   caddy run --config Caddyfile.example --adapter caddyfile
 #
 # The API is then reachable at https://wa.example.com with the daemon's
@@ -12,5 +12,5 @@
 # is only reachable through Caddy.
 
 wa.example.com {
-	reverse_proxy 127.0.0.1:3000
+	reverse_proxy 127.0.0.1:47310
 }

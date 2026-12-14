@@ -21,6 +21,27 @@ const { WhatsAppMcpClient } = require("../../src/mcp/client");
 const { DaemonServer } = require("../../src/daemon/server");
 const { MessageRingBuffer } = require("../../src/mcp/ring-buffer");
 
+test("compatibility patch forwards declared MIME to media decryption and is idempotent", () => {
+  const { patchMediaDownloadSource } = require("../../scripts/wwebjs-patch");
+  const source = "return ({\n                        type: msg.type,\n                        signal: new AbortController().signal,\n});";
+  const patched = patchMediaDownloadSource(source);
+  const options = new Function("msg", patched)({ type: "ptt", mimetype: "audio/ogg; codecs=opus" });
+  assert.equal(options.mimetype, "audio/ogg; codecs=opus");
+  assert.equal(options.type, "ptt");
+  assert.equal(patchMediaDownloadSource(patched), patched);
+  assert.throws(() => patchMediaDownloadSource("unknown version"), /Unsupported/);
+});
+
+test("media metadata reads the native Message payload before a file is cached", () => {
+  const result = extractMediaInfo({ id: { $1: "false_123@lid_FRESH", remote: "123@lid" }, hasMedia: true, type: "image", _data: { mimetype: "image/jpeg", filename: "fresh.jpg", size: 1234 } });
+  assert.equal(result.messageId, "false_123@lid_FRESH");
+  assert.equal(result.chatId, "123@lid");
+  assert.equal(result.mimetype, "image/jpeg");
+  assert.equal(result.filename, "fresh.jpg");
+  assert.equal(result.filesize, 1234);
+  assert.equal(extractMediaInfo({ id: {}, hasMedia: true }).messageId, null);
+});
+
 test("cleanMessageId sanitizes WhatsApp message IDs for filesystem safety", () => {
   assert.equal(cleanMessageId("false_15551234567@c.us_3EB0ABC123"), "false_15551234567_c_us_3EB0ABC123");
   assert.equal(cleanMessageId("true_120363000000@g.us_3EB0XYZ:1"), "true_120363000000_g_us_3EB0XYZ_1");
@@ -253,6 +274,7 @@ test("DaemonServer handles /media/info, /media/download, and /media/recent", asy
   };
 
   const server = new DaemonServer({ service: mockService, token: "test_token" });
+  fs.writeFileSync(path.join(tmpDir, "saved.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   const httpServer = http.createServer((req, res) => server.handle(req, res));
   await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
   const port = httpServer.address().port;
@@ -292,6 +314,21 @@ test("DaemonServer handles /media/info, /media/download, and /media/recent", asy
   assert.equal(dlRes.data.ok, true);
   assert.equal(dlRes.data.filename, "saved.png");
 
+  const contentRes = await fetch(`${base}/media/content?messageId=valid_msg_1`, { headers: { "x-wa-token": "test_token" } });
+  assert.equal(contentRes.status, 200);
+  assert.equal(contentRes.headers.get("content-type"), "image/png");
+  assert.equal(contentRes.headers.get("content-length"), "4");
+  assert.match(contentRes.headers.get("content-disposition"), /filename="saved.png"/);
+  assert.deepEqual(Buffer.from(await contentRes.arrayBuffer()), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  const rangeRes = await fetch(`${base}/media/content?messageId=valid_msg_1`, { headers: { "x-wa-token": "test_token", range: "bytes=1-2" } });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get("content-range"), "bytes 1-2/4");
+  assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), Buffer.from([0x50, 0x4e]));
+
+  const missingAuthContent = await fetch(`${base}/media/content?messageId=valid_msg_1`);
+  assert.equal(missingAuthContent.status, 401);
+
   const dlExpired = await req("/media/download", "POST", { messageId: "fail_expired" });
   assert.equal(dlExpired.status, 409);
   assert.equal(dlExpired.data.ok, false);
@@ -308,7 +345,7 @@ test("DaemonServer handles /media/info, /media/download, and /media/recent", asy
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("createMcpServer registers all 17 tools and handles incoming media tools", async () => {
+test("createMcpServer registers 47 tools and handles incoming media tools", async () => {
   const mockClient = {
     getRecentMedia: async ({ chatId, type, limit }) => ({
       ok: true,
@@ -348,7 +385,7 @@ test("createMcpServer registers all 17 tools and handles incoming media tools", 
   const { server } = createMcpServer({ client: mockClient });
   const tools = server._registeredTools;
 
-  assert.equal(Object.keys(tools).length, 18);
+  assert.equal(Object.keys(tools).length, 47);
   assert.ok(tools["whatsapp_get_transcript"]);
   assert.ok(tools["whatsapp_search"]);
   assert.ok(tools["whatsapp_get_recent_media"]);

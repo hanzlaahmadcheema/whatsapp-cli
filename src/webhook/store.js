@@ -17,6 +17,17 @@ const {
 } = require("./types");
 const { validateWebhookUrl } = require("./security");
 
+function webhookConflict(message = "Webhook endpoint changed since it was checked; no change was made.") {
+  const error = new Error(message);
+  error.code = "WEBHOOK_CONFLICT";
+  return error;
+}
+
+function nextUpdatedAt(previous) {
+  const previousMs = Date.parse(previous || "");
+  return new Date(Math.max(Date.now(), Number.isFinite(previousMs) ? previousMs + 1 : 0)).toISOString();
+}
+
 /**
  * Ensures the managed webhook directory exists with restrictive permissions (0700).
  */
@@ -136,7 +147,7 @@ function saveEndpoints(endpointsMap, customDir) {
  * @param {string} [customDir] - Storage directory override
  * @returns {object} The created endpoint including the plaintext secret (only returned on creation)
  */
-function createEndpoint(data = {}, customDir) {
+function createEndpoint(data = {}, customDir, options = {}) {
   if (!data.url) {
     throw new Error("Endpoint URL is required.");
   }
@@ -184,7 +195,10 @@ function createEndpoint(data = {}, customDir) {
     if (data.secret && typeof data.secret === "string" && data.secret.trim()) {
       existing.secret = data.secret.trim();
     }
-    existing.updatedAt = new Date().toISOString();
+    existing.updatedAt = nextUpdatedAt(existing.updatedAt);
+    if (options.setupTransaction) {
+      existing._setupTransaction = { ...options.setupTransaction, latestUpdatedAt: existing.updatedAt };
+    }
 
     endpoints[existingId] = existing;
     saveEndpoints(endpoints, customDir);
@@ -214,12 +228,133 @@ function createEndpoint(data = {}, customDir) {
     createdAt: now,
     updatedAt: now,
   };
+  if (options.setupTransaction) {
+    endpoint._setupTransaction = { ...options.setupTransaction, latestUpdatedAt: endpoint.updatedAt };
+  }
 
   endpoints[id] = endpoint;
   saveEndpoints(endpoints, customDir);
 
   // Return unmasked secret on creation only
   return { ...endpoint };
+}
+
+/**
+ * Atomically configures the CRM webhook only if the endpoint still matches the
+ * version observed by the caller, or creates it only when no URL match exists.
+ * The previous configuration is returned without its signing secret so setup
+ * can conditionally restore it if saving the local profile later fails.
+ */
+function setupEndpoint(data = {}, expectedUpdatedAt, operationId, customDir) {
+  if (expectedUpdatedAt !== null && (typeof expectedUpdatedAt !== "string" || !expectedUpdatedAt)) {
+    throw new Error("expectedUpdatedAt must be a version string or null.");
+  }
+  if (typeof operationId !== "string" || !/^[a-f0-9-]{36}$/i.test(operationId)) {
+    throw new Error("operationId must be a UUID.");
+  }
+  if (!data.url) throw new Error("Endpoint URL is required.");
+  const validatedUrl = validateWebhookUrl(data.url, normalizeSecurity(data.security)).url;
+  const endpoints = loadEndpoints(customDir);
+  const existing = Object.values(endpoints).find((endpoint) =>
+    endpoint.url.trim().toLowerCase() === validatedUrl.trim().toLowerCase()
+  );
+  const requestFingerprint = crypto.createHash("sha256").update(JSON.stringify({
+    url: validatedUrl,
+    name: typeof data.name === "string" ? data.name.trim() : null,
+    events: normalizeEvents(data.events),
+    enabled: data.enabled !== undefined ? Boolean(data.enabled) : true,
+    security: normalizeSecurity(data.security),
+    privacy: normalizePrivacy(data.privacy),
+    profile: normalizeProfile(data.profile),
+    routing: data.routing
+      ? {
+          allowlist: Array.isArray(data.routing.allowlist) ? data.routing.allowlist : [],
+          exclusion: Array.isArray(data.routing.exclusion) ? data.routing.exclusion : [],
+        }
+      : {
+          allowlist: Array.isArray(data.allowlist) ? data.allowlist : [],
+          exclusion: Array.isArray(data.exclusion) ? data.exclusion : [],
+        },
+    secretHash: typeof data.secret === "string" && data.secret.trim()
+      ? crypto.createHash("sha256").update(data.secret.trim()).digest("hex")
+      : null,
+  })).digest("hex");
+  if (existing?._setupTransaction?.operationId === operationId) {
+    const transaction = existing._setupTransaction;
+    if (transaction.requestFingerprint !== requestFingerprint || transaction.latestUpdatedAt !== existing.updatedAt) throw webhookConflict();
+    return {
+      endpoint: sanitizeEndpoint(existing, { exposeSecret: true }),
+      created: transaction.created,
+      previousEndpoint: transaction.previousEndpoint,
+    };
+  }
+  if (existing && (expectedUpdatedAt === null || existing.updatedAt !== expectedUpdatedAt)) throw webhookConflict();
+  if (!existing && expectedUpdatedAt !== null) throw webhookConflict();
+  if (existing?._setupTransaction) throw webhookConflict("Another CRM webhook setup operation is still pending.");
+
+  const previousEndpoint = existing ? sanitizeEndpoint(existing, { exposeSecret: false }) : null;
+  const endpointData = existing ? {
+    privacy: existing.privacy,
+    profile: existing.profile,
+    routing: existing.routing,
+    enabled: existing.enabled,
+    ...data,
+    events: [...new Set([...(existing.events || []), ...(Array.isArray(data.events) ? data.events : data.events ? [data.events] : [])])],
+  } : data;
+  const setupTransaction = {
+    operationId,
+    requestFingerprint,
+    created: !existing,
+    previousEndpoint,
+  };
+  const endpoint = createEndpoint(endpointData, customDir, { setupTransaction });
+  return { endpoint: sanitizeEndpoint(endpoint, { exposeSecret: true }), created: !existing, previousEndpoint };
+}
+
+function finalizeSetupEndpoint(operationId, endpointId, customDir) {
+  const endpoints = loadEndpoints(customDir);
+  const endpoint = endpoints[endpointId];
+  if (endpoint?._completedSetupOperationId === operationId) return { finalized: true, id: endpointId };
+  const transaction = endpoint?._setupTransaction;
+  if (!transaction || transaction.operationId !== operationId || transaction.latestUpdatedAt !== endpoint.updatedAt) throw webhookConflict();
+  const finalized = { ...endpoint, _completedSetupOperationId: operationId };
+  delete finalized._setupTransaction;
+  endpoints[endpointId] = finalized;
+  saveEndpoints(endpoints, customDir);
+  return { finalized: true, id: endpointId };
+}
+
+function rollbackSetupEndpoint(operationId, endpointId, customDir) {
+  const endpoints = loadEndpoints(customDir);
+  const endpoint = endpoints[endpointId];
+  if (!endpoint) return { rolledBack: true, id: endpointId };
+  if (endpoint._rolledBackSetupOperationId === operationId) return { rolledBack: true, id: endpointId };
+  const transaction = endpoint._setupTransaction;
+  if (!transaction || transaction.operationId !== operationId || transaction.latestUpdatedAt !== endpoint.updatedAt) throw webhookConflict();
+  if (transaction.created) {
+    delete endpoints[endpointId];
+    saveEndpoints(endpoints, customDir);
+    return { rolledBack: true, id: endpointId };
+  }
+  const previous = transaction.previousEndpoint;
+  if (!previous || previous.id !== endpointId) throw webhookConflict();
+  const restored = {
+    ...endpoint,
+    url: previous.url,
+    name: previous.name,
+    events: previous.events,
+    enabled: previous.enabled,
+    privacy: previous.privacy,
+    security: previous.security,
+    profile: previous.profile,
+    routing: previous.routing,
+    updatedAt: nextUpdatedAt(endpoint.updatedAt),
+    _rolledBackSetupOperationId: operationId,
+  };
+  delete restored._setupTransaction;
+  endpoints[endpointId] = restored;
+  saveEndpoints(endpoints, customDir);
+  return { rolledBack: true, id: endpointId };
 }
 
 /**
@@ -246,13 +381,14 @@ function listEndpoints(customDir, { exposeSecret = false } = {}) {
 /**
  * Updates an existing webhook endpoint configuration.
  */
-function updateEndpoint(id, updates = {}, customDir) {
+function updateEndpoint(id, updates = {}, customDir, options = {}) {
   if (!id) throw new Error("Endpoint ID is required.");
   const endpoints = loadEndpoints(customDir);
   const current = endpoints[id];
   if (!current) {
     throw new Error(`Webhook endpoint not found: "${id}"`);
   }
+  if (options.expectedUpdatedAt !== undefined && current.updatedAt !== options.expectedUpdatedAt) throw webhookConflict();
 
   let updatedUrl = current.url;
   const updatedSecurity = updates.security
@@ -314,7 +450,7 @@ function updateEndpoint(id, updates = {}, customDir) {
     privacy: updatedPrivacy,
     security: updatedSecurity,
     routing: updatedRouting,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nextUpdatedAt(current.updatedAt),
   };
 
   endpoints[id] = updated;
@@ -326,12 +462,13 @@ function updateEndpoint(id, updates = {}, customDir) {
 /**
  * Deletes an endpoint from persistent storage.
  */
-function deleteEndpoint(id, customDir) {
+function deleteEndpoint(id, customDir, options = {}) {
   if (!id) throw new Error("Endpoint ID is required.");
   const endpoints = loadEndpoints(customDir);
   if (!endpoints[id]) {
     throw new Error(`Webhook endpoint not found: "${id}"`);
   }
+  if (options.expectedUpdatedAt !== undefined && endpoints[id].updatedAt !== options.expectedUpdatedAt) throw webhookConflict();
 
   delete endpoints[id];
   saveEndpoints(endpoints, customDir);
@@ -420,6 +557,9 @@ module.exports = {
   loadEndpoints,
   saveEndpoints,
   createEndpoint,
+  setupEndpoint,
+  finalizeSetupEndpoint,
+  rollbackSetupEndpoint,
   getEndpoint,
   listEndpoints,
   updateEndpoint,

@@ -4,6 +4,9 @@ const { URL } = require("url");
 const { ok, fail } = require("../ipc/protocol");
 const {
   createEndpoint,
+  setupEndpoint,
+  finalizeSetupEndpoint,
+  rollbackSetupEndpoint,
   getEndpoint,
   listEndpoints,
   updateEndpoint,
@@ -27,6 +30,16 @@ const {
   setBlockBots,
   loadRoutingConfig,
 } = require("../webhook");
+
+function parseIfMatch(req) {
+  const raw = req.headers["if-match"];
+  if (raw === undefined) return { present: false, value: undefined, invalid: false };
+  if (typeof raw !== "string") return { present: true, value: undefined, invalid: true };
+  let value = raw.trim();
+  if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+  if (!value || value === "*" || value.includes(",")) return { present: true, value: undefined, invalid: true };
+  return { present: true, value, invalid: false };
+}
 
 /**
  * Handles all REST API requests under /webhooks
@@ -64,6 +77,48 @@ async function handleWebhookRoute(server, req, res, pathname, method) {
         return server.json(res, 201, ok({ endpoint }));
       } catch (err) {
         return server.json(res, 400, fail("VALIDATION_ERROR", err.message));
+      }
+    });
+  }
+
+  // Setup-specific compare-and-set upsert. Legacy POST /webhooks remains
+  // intentionally unconditional for existing CLI integrations.
+  if (pathname === "/webhooks/setup" && method === "POST") {
+    return server.withBody(req, res, async (body) => {
+      if (!body || !Object.prototype.hasOwnProperty.call(body, "expectedUpdatedAt")
+          || (body.expectedUpdatedAt !== null && (typeof body.expectedUpdatedAt !== "string" || !body.expectedUpdatedAt))) {
+        return server.json(res, 400, fail("BAD_REQUEST", "expectedUpdatedAt must be a version string or null."));
+      }
+      if (typeof body.operationId !== "string" || !/^[a-f0-9-]{36}$/i.test(body.operationId)) {
+        return server.json(res, 400, fail("BAD_REQUEST", "operationId must be a UUID."));
+      }
+      try {
+        const { expectedUpdatedAt, operationId, ...endpointData } = body;
+        const result = setupEndpoint(endpointData, expectedUpdatedAt, operationId, queue.dataDir);
+        return server.json(res, 200, ok(result));
+      } catch (err) {
+        const status = err.code === "WEBHOOK_CONFLICT" ? 409 : 400;
+        const code = err.code === "WEBHOOK_CONFLICT" ? err.code : "VALIDATION_ERROR";
+        return server.json(res, status, fail(code, err.message));
+      }
+    });
+  }
+
+  if ((pathname === "/webhooks/setup/commit" || pathname === "/webhooks/setup/rollback") && method === "POST") {
+    return server.withBody(req, res, async (body) => {
+      if (!body || typeof body.operationId !== "string" || !/^[a-f0-9-]{36}$/i.test(body.operationId)
+          || typeof body.endpointId !== "string" || !body.endpointId) {
+        return server.json(res, 400, fail("BAD_REQUEST", "operationId and endpointId are required."));
+      }
+      try {
+        const result = pathname.endsWith("/commit")
+          ? finalizeSetupEndpoint(body.operationId, body.endpointId, queue.dataDir)
+          : rollbackSetupEndpoint(body.operationId, body.endpointId, queue.dataDir);
+        return server.json(res, 200, ok(result));
+      } catch (err) {
+        const status = err.code === "WEBHOOK_CONFLICT" ? 409 : 400;
+        const code = err.code === "WEBHOOK_CONFLICT" ? err.code : "WEBHOOK_SETUP_ERROR";
+        return server.json(res, status, fail(code, err.message));
       }
     });
   }
@@ -462,11 +517,14 @@ async function handleWebhookRoute(server, req, res, pathname, method) {
     if (!action && (method === "PATCH" || method === "PUT")) {
       return server.withBody(req, res, async (body) => {
         try {
-          const updated = updateEndpoint(id, body || {}, queue.dataDir);
+          const ifMatch = parseIfMatch(req);
+          if (ifMatch.invalid) return server.json(res, 400, fail("BAD_REQUEST", "If-Match must contain one webhook version."));
+          const updated = updateEndpoint(id, body || {}, queue.dataDir, { expectedUpdatedAt: ifMatch.value });
           return server.json(res, 200, ok({ endpoint: updated }));
         } catch (err) {
-          const status = err.message.includes("not found") ? 404 : 400;
-          return server.json(res, status, fail("UPDATE_ERROR", err.message));
+          const status = err.code === "WEBHOOK_CONFLICT" ? 409 : err.message.includes("not found") ? 404 : 400;
+          const code = err.code === "WEBHOOK_CONFLICT" ? err.code : "UPDATE_ERROR";
+          return server.json(res, status, fail(code, err.message));
         }
       });
     }
@@ -474,11 +532,14 @@ async function handleWebhookRoute(server, req, res, pathname, method) {
     // DELETE /webhooks/:id
     if (!action && method === "DELETE") {
       try {
-        const deleted = deleteEndpoint(id, queue.dataDir);
+        const ifMatch = parseIfMatch(req);
+        if (ifMatch.invalid) return server.json(res, 400, fail("BAD_REQUEST", "If-Match must contain one webhook version."));
+        const deleted = deleteEndpoint(id, queue.dataDir, { expectedUpdatedAt: ifMatch.value });
         return server.json(res, 200, ok({ deleted: true, id: deleted.id }));
       } catch (err) {
-        const status = err.message.includes("not found") ? 404 : 400;
-        return server.json(res, status, fail("DELETE_ERROR", err.message));
+        const status = err.code === "WEBHOOK_CONFLICT" ? 409 : err.message.includes("not found") ? 404 : 400;
+        const code = err.code === "WEBHOOK_CONFLICT" ? err.code : "DELETE_ERROR";
+        return server.json(res, status, fail(code, err.message));
       }
     }
   }

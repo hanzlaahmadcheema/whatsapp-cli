@@ -56,7 +56,7 @@ class DaemonServer {
     this.tlsKey = tlsKey;
     this.isHttps = Boolean(tlsCert && tlsKey);
     // Fail loudly at construction when only half of a TLS pair is given.
-    validateTlsConfig({ tlsCert, tlsKey });
+    validateTlsConfig({ tlsCert, tlsKey, host });
     this.rateLimiter = new RateLimiter(rateLimitPerMin);
     this.rateLimitPerMin = rateLimitPerMin;
     // Phase 4 — per-key limiter: one bucket per key id, shared across
@@ -324,6 +324,12 @@ class DaemonServer {
     if (pathname === ROUTES.MEDIA_INFO && method === "GET") {
       return this.handleMediaInfo(req, res);
     }
+    if (pathname === ROUTES.MEDIA_CONTENT && method === "GET") {
+      return this.handleMediaContent(req, res);
+    }
+    if (pathname === ROUTES.POLL_VOTES && method === "GET") {
+      return this.handlePollVotes(req, res);
+    }
     if (pathname === ROUTES.MEDIA_DOWNLOAD && method === "POST") {
       return this.withBody(req, res, (body) => this.handleMediaDownload(res, body));
     }
@@ -504,6 +510,9 @@ class DaemonServer {
   resultStatus(result) {
     if (result.ok) return 200;
     const code = (result.error && result.error.code) || "";
+    if (code === "GROUPS_UNAVAILABLE") return 503;
+    if (code === "GROUP_PARTICIPANTS_UNAVAILABLE") return 503;
+    if (code === "INVALID_GROUPS_RESPONSE") return 502;
     if (code === "BAD_REQUEST" || code.startsWith("INVALID_")) return 400;
     if (code === "NOT_FOUND") return 404;
     if (code === "DAILY_CAP_REACHED") return 429;
@@ -662,7 +671,8 @@ class DaemonServer {
       session: this.sessionName,
       account: this.service.account,
       lastError: this.service.lastError,
-      qr: this.service.latestQr || this.service.controller?.client?.latestQr || null,
+      // QR values link a WhatsApp device and are available only on the
+      // admin-scoped /login stream, never on read-scoped /status.
       // Phase 3 — session health: epoch-ms timestamps (null when never).
       lastDisconnectAt: this.service.lastDisconnectAt || null,
       lastQrAt: this.service.lastQrAt || null,
@@ -946,6 +956,7 @@ class DaemonServer {
     if (!Number.isFinite(limit)) limit = 50;
     limit = Math.max(1, Math.min(limit, 200));
     const groups = await this.service.getGroups({ limit });
+    if (!Array.isArray(groups)) return this.json(res, this.resultStatus(groups), groups);
     return this.json(res, 200, ok({ count: groups.length, groups }));
   }
 
@@ -996,6 +1007,76 @@ class DaemonServer {
     const result = await this.service.downloadMedia({ messageId, outputDir, filename });
     const code = result.ok ? 200 : (result.error && result.error.code === "NOT_FOUND" ? 404 : 409);
     return this.json(res, code, result);
+  }
+
+  async handleMediaContent(req, res) {
+    const messageId = new URL(req.url, "http://x").searchParams.get("messageId");
+    if (!messageId) return this.json(res, 400, fail("BAD_REQUEST", "`messageId` query parameter is required."));
+    const result = await this.service.downloadMedia({ messageId });
+    if (!result.ok) {
+      const code = result.error && result.error.code;
+      return this.json(res, code === "NOT_FOUND" ? 404 : code === "NOT_READY" ? 503 : 409, result);
+    }
+    const fs = require("fs");
+    let stat;
+    try {
+      const link = fs.lstatSync(result.filePath);
+      if (!link.isFile() || link.isSymbolicLink()) throw new Error("not a regular file");
+      stat = fs.statSync(result.filePath);
+    } catch (_) {
+      return this.json(res, 404, fail("MEDIA_FILE_MISSING", "The downloaded media file is no longer available."));
+    }
+    const filename = String(result.filename || "media").replace(/[\r\n"\\]/g, "_");
+    const headers = {
+      "content-type": result.mimetype || "application/octet-stream",
+      "content-disposition": `inline; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      "x-media-filename": encodeURIComponent(filename),
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+      "accept-ranges": "bytes",
+    };
+    const range = req.headers.range;
+    let status = 200;
+    let start = 0;
+    let end = Math.max(0, stat.size - 1);
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match || (!match[1] && !match[2]) || stat.size === 0) {
+        res.writeHead(416, { "content-range": `bytes */${stat.size}`, "accept-ranges": "bytes" });
+        return res.end();
+      }
+      if (!match[1]) {
+        const suffix = Number(match[2]);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+          res.writeHead(416, { "content-range": `bytes */${stat.size}`, "accept-ranges": "bytes" });
+          return res.end();
+        }
+        start = Math.max(0, stat.size - suffix);
+      } else {
+        start = Number(match[1]);
+        if (match[2]) end = Number(match[2]);
+      }
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= stat.size) {
+        res.writeHead(416, { "content-range": `bytes */${stat.size}`, "accept-ranges": "bytes" });
+        return res.end();
+      }
+      end = Math.min(end, stat.size - 1);
+      status = 206;
+      headers["content-range"] = `bytes ${start}-${end}/${stat.size}`;
+    }
+    headers["content-length"] = String(end - start + 1);
+    res.writeHead(status, headers);
+    const stream = require("fs").createReadStream(result.filePath, { start, end });
+    stream.on("error", () => { if (!res.writableEnded) res.destroy(); });
+    stream.pipe(res);
+    return res;
+  }
+
+  async handlePollVotes(req, res) {
+    const messageId = new URL(req.url, "http://x").searchParams.get("messageId");
+    if (!messageId) return this.json(res, 400, fail("BAD_REQUEST", "`messageId` query parameter is required."));
+    const result = await this.service.getPollVotes({ messageId });
+    return this.json(res, result.ok ? 200 : result.error?.code === "NOT_FOUND" ? 404 : result.error?.code === "NOT_READY" ? 503 : 409, result);
   }
 
   async handleRecentMedia(req, res) {

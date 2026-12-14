@@ -24,6 +24,7 @@ function parseArgs(argv, env = process.env) {
   const sp = sessionPaths(session);
   // Flags win over env vars, env vars win over the loopback defaults.
   const config = resolvePublicConfig({
+    sessionName: session,
     flags: {
       host: idx("--host"),
       port: idx("--port"),
@@ -81,7 +82,10 @@ async function main(argv = process.argv.slice(2)) {
   process.env.WA_SESSION = args.session;
 
   if (args.detach) {
-    spawnDetached();
+    // Preserve the selected session and listener settings in the child.
+    // Otherwise a named/custom-port daemon would silently detach as the
+    // default session on its default port.
+    spawnDetached(argv);
     return;
   }
 
@@ -186,10 +190,23 @@ async function main(argv = process.argv.slice(2)) {
   });
 }
 
-function spawnDetached() {
+function detachedDaemonArgs(argv = []) {
+  return argv.filter((arg) => arg !== "--detach");
+}
+
+function restartDaemonArgs(daemonState, sessionName = "session", env = process.env) {
+  const args = [];
+  if (sessionName !== "session") args.push("--session", sessionName);
+  if (daemonState?.host) args.push("--host", String(daemonState.host));
+  const port = daemonState?.port ?? env.WA_PORT;
+  if (port !== undefined && port !== null && port !== "") args.push("--port", String(port));
+  return args;
+}
+
+function spawnDetached(argv = []) {
   const { spawn } = require("child_process");
   const daemonIndex = path.join(paths.root, "src", "daemon", "index.js");
-  const child = spawn(process.execPath, [daemonIndex], {
+  const child = spawn(process.execPath, [daemonIndex, ...detachedDaemonArgs(argv)], {
     detached: true,
     stdio: "ignore",
     env: process.env,
@@ -198,7 +215,7 @@ function spawnDetached() {
   console.log("spawned wa daemon (detached) pid=" + child.pid);
 }
 
-module.exports = { main, parseArgs, spawnDetached };
+module.exports = { main, parseArgs, spawnDetached, detachedDaemonArgs, restartDaemonArgs };
 
 if (require.main === module) {
   main().catch((err) => {

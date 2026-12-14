@@ -6,6 +6,16 @@ const { STATE } = require("../ipc/protocol");
 
 let _clientFactory = null;
 
+// New WhatsApp Web builds expose the same serialized key as `$1`.
+// Preserve its exact value; never derive a phone JID from an LID.
+function normalizeMessageId(message) {
+  const id = message?.id;
+  if (id && typeof id === "object" && !id._serialized && typeof id.$1 === "string") {
+    id._serialized = id.$1;
+  }
+  return message;
+}
+
 function setClientFactory(fn) {
   _clientFactory = fn;
 }
@@ -43,6 +53,10 @@ class WhatsAppClient extends EventEmitter {
   }
 
   attachEvents(client) {
+    if (typeof client.getMessageById === "function") {
+      const getMessageById = client.getMessageById.bind(client);
+      client.getMessageById = async (...args) => normalizeMessageId(await getMessageById(...args));
+    }
     client.on("qr", (qr) => {
       this.latestQr = qr;
       this.setState(STATE.LINKING);
@@ -71,7 +85,7 @@ class WhatsAppClient extends EventEmitter {
     });
 
     client.on("message", (msg) => {
-      this.emit("message", msg);
+      this.emit("message", normalizeMessageId(msg));
     });
 
     // Phase 2: forward the raw client's message_create (own messages too —
@@ -82,11 +96,21 @@ class WhatsAppClient extends EventEmitter {
     // (message, ack) with ack 1 sent / 2 delivered / 3 read / 4 played /
     // -1 error.
     client.on("message_create", (msg) => {
-      this.emit("message_create", msg);
+      this.emit("message_create", normalizeMessageId(msg));
     });
 
     client.on("message_ack", (msg, ack) => {
-      this.emit("message_ack", msg, ack);
+      this.emit("message_ack", normalizeMessageId(msg), ack);
+    });
+
+    // Native poll votes are emitted by whatsapp-web.js as `vote_update`.
+    // Forward them through the same wrapper used by daemon services.
+    client.on("vote_update", (vote) => {
+      normalizeMessageId(vote.parentMessage);
+      if (vote.parentMsgKey && !vote.parentMsgKey._serialized && typeof vote.parentMsgKey.$1 === "string") {
+        vote.parentMsgKey._serialized = vote.parentMsgKey.$1;
+      }
+      this.emit("vote_update", vote);
     });
   }
 

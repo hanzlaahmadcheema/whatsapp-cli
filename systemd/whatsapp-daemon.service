@@ -12,6 +12,8 @@ ExecStart=/usr/bin/node src/daemon/index.js --foreground
 Restart=on-failure
 RestartSec=5s
 Environment=NODE_ENV=production
+Environment=WA_HOST=127.0.0.1
+Environment=WA_PORT=47310
 
 [Install]
 WantedBy=default.target

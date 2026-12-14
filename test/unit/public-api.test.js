@@ -13,6 +13,7 @@ const { DaemonServer } = require("../../src/daemon/server");
 const { STATE } = require("../../src/ipc/protocol");
 const { TOKEN_HEADER, getStoredToken, rotateStoredToken } = require("../../src/ipc/token");
 const { paths } = require("../../src/config/paths");
+const { parseArgs, detachedDaemonArgs, restartDaemonArgs } = require("../../src/daemon/index");
 const {
   DEFAULTS,
   parseByteSize,
@@ -85,7 +86,7 @@ function rawRequest(base, pathname, { method = "GET", headers = {} } = {}) {
 test("public-api config: defaults preserve loopback-only behaviour", () => {
   const cfg = resolvePublicConfig({ flags: {}, env: {} });
   assert.equal(cfg.host, "127.0.0.1");
-  assert.equal(cfg.port, 0);
+  assert.equal(cfg.port, 47310);
   assert.equal(cfg.token, null);
   assert.equal(cfg.tls, false);
   assert.equal(cfg.rateLimitPerMin, 60);
@@ -96,15 +97,17 @@ test("public-api config: defaults preserve loopback-only behaviour", () => {
 test("public-api config: flags beat env, env beats defaults", () => {
   const env = {
     WA_HOST: "0.0.0.0",
-    WA_PORT: "3001",
+    WA_PORT: "47310",
+    WA_TLS_CERT: "/x/cert.pem",
+    WA_TLS_KEY: "/x/key.pem",
     WA_API_KEY: "env-key",
     WA_RATE_LIMIT_PER_MIN: "120",
     WA_BODY_LIMIT: "512kb",
     WA_CORS_ORIGINS: "https://a.example.com, https://b.example.com",
   };
-  const cfg = resolvePublicConfig({ flags: { host: "127.0.0.2", port: "3002" }, env });
+  const cfg = resolvePublicConfig({ flags: { host: "127.0.0.2", port: "47310" }, env });
   assert.equal(cfg.host, "127.0.0.2");
-  assert.equal(cfg.port, 3002);
+  assert.equal(cfg.port, 47310);
   assert.equal(cfg.token, "env-key");
   assert.equal(cfg.rateLimitPerMin, 120);
   assert.equal(cfg.bodyLimitBytes, 512 * 1024);
@@ -112,12 +115,34 @@ test("public-api config: flags beat env, env beats defaults", () => {
 
   const envOnly = resolvePublicConfig({ flags: {}, env });
   assert.equal(envOnly.host, "0.0.0.0");
-  assert.equal(envOnly.port, 3001);
+  assert.equal(envOnly.port, 47310);
+  assert.equal(envOnly.tls, true);
+});
+
+test("named sessions may use a dedicated high port while the default stays on 47310", () => {
+  const args = parseArgs(["--session", "crmtest2", "--host", "127.0.0.1", "--port", "47312"], {});
+  assert.equal(args.session, "crmtest2");
+  assert.equal(args.port, 47312);
+  assert.equal(parseArgs(["--session", "crmtest2"], {}).port, 47310);
+  assert.throws(() => parseArgs(["--port", "47312"], {}), /default WhatsApp CLI session.*47310/);
+  assert.throws(() => parseArgs(["--session", "crmtest2", "--port", "47311"], {}), /47311.*reserved/);
+  assert.throws(() => parseArgs(["--session", "crmtest2", "--port", "3000"], {}), /3000.*reserved/);
+  assert.throws(() => parseArgs(["--session", "crmtest2", "--port", "0"], {}), /0.*reserved/);
+  assert.deepEqual(detachedDaemonArgs(["--session", "crmtest2", "--host", "127.0.0.1", "--port", "47312", "--detach"]), ["--session", "crmtest2", "--host", "127.0.0.1", "--port", "47312"]);
+  assert.deepEqual(restartDaemonArgs({ session: "crmtest2", host: "127.0.0.1", port: 47312 }, "crmtest2"), ["--session", "crmtest2", "--host", "127.0.0.1", "--port", "47312"]);
+  assert.deepEqual(restartDaemonArgs({ session: "session", host: "127.0.0.1", port: 47310 }, "session"), ["--host", "127.0.0.1", "--port", "47310"]);
+  assert.deepEqual(restartDaemonArgs(null, "crmtest2", { WA_PORT: "47312" }), ["--session", "crmtest2", "--port", "47312"]);
 });
 
 test("public-api config: invalid values fail loudly", () => {
   assert.throws(() => resolvePublicConfig({ flags: {}, env: { WA_PORT: "abc" } }), /Invalid port/);
   assert.throws(() => resolvePublicConfig({ flags: {}, env: { WA_PORT: "70000" } }), /Invalid port/);
+  assert.throws(() => resolvePublicConfig({ flags: {}, env: { WA_PORT: "3000" } }), /reserved port 47310/);
+  assert.throws(() => resolvePublicConfig({ flags: { port: "0" }, env: {} }), /reserved port 47310/);
+  assert.throws(
+    () => resolvePublicConfig({ flags: {}, env: { WA_HOST: "0.0.0.0" } }),
+    /Public bind on 0\.0\.0\.0 requires TLS/
+  );
   assert.throws(
     () => resolvePublicConfig({ flags: {}, env: { WA_RATE_LIMIT_PER_MIN: "0" } }),
     /WA_RATE_LIMIT_PER_MIN/
@@ -145,8 +170,19 @@ test("TLS config: half a pair fails loudly, a full pair passes", () => {
   assert.doesNotThrow(() => validateTlsConfig({ tlsCert: null, tlsKey: null }));
   assert.doesNotThrow(() => validateTlsConfig({ tlsCert: "/x/cert.pem", tlsKey: "/x/key.pem" }));
   assert.throws(
+    () => validateTlsConfig({ host: "0.0.0.0", tlsCert: null, tlsKey: null }),
+    /Public bind on 0\.0\.0\.0 requires TLS/
+  );
+  assert.doesNotThrow(
+    () => validateTlsConfig({ host: "0.0.0.0", tlsCert: "/x/cert.pem", tlsKey: "/x/key.pem" })
+  );
+  assert.throws(
     () => new DaemonServer({ service: {}, tlsCert: "/x/cert.pem" }),
     /must be set together/
+  );
+  assert.throws(
+    () => new DaemonServer({ service: {}, host: "0.0.0.0" }),
+    /Public bind on 0\.0\.0\.0 requires TLS/
   );
 });
 

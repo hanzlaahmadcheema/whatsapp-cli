@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const {
   DEFAULT_WEBHOOK_DIR,
   DEFAULT_ROUTES_FILE,
+  WEBHOOK_EVENTS,
   PERMISSIONS,
 } = require("./constants");
 const { loadEndpoints } = require("./store");
@@ -140,6 +141,7 @@ function extractSenderIdentifiers(payload) {
     data.author,
     data.chatId,
     data.sender,
+    data.voter,
   ];
 
   for (const item of candidates) {
@@ -251,6 +253,18 @@ function createEmptyRoutingConfig() {
     blockBots: true,
     multiDestination: false,
   };
+}
+
+function normalizeRuleEvents(events) {
+  if (events === undefined || events === null) return undefined;
+  if (!Array.isArray(events) || events.length === 0) {
+    throw new Error("Rule events must be a non-empty array of supported webhook events.");
+  }
+  const normalized = [...new Set(events.map((event) => typeof event === "string" ? event.trim() : ""))];
+  if (normalized.some((event) => !WEBHOOK_EVENTS.includes(event))) {
+    throw new Error(`Rule events must use supported webhook events: ${WEBHOOK_EVENTS.join(", ")}`);
+  }
+  return normalized;
 }
 
 /**
@@ -519,14 +533,18 @@ function resolveDestinations(payload, availableEndpoints, customDir, options = {
 
   // Precedence 1: Explicit contact-to-endpoint mapping
   if (hasExplicitRules) {
+    const eventName = typeof payload?.event === "string" ? payload.event : null;
     const matchingRules = config.rules.filter((rule) => {
       if (rule.enabled === false) return false;
+      if (Array.isArray(rule.events) && (!eventName || !rule.events.includes(eventName))) return false;
       return matchesContact(rule.contact, candidateIdentifiers);
     });
 
     if (matchingRules.length > 0) {
-      // Deterministic sort: priority desc, createdAt asc, id asc
+      // Event-specific rules take precedence; then priority, age, and ID break ties.
       matchingRules.sort((a, b) => {
+        const specificity = Number(Array.isArray(b.events)) - Number(Array.isArray(a.events));
+        if (specificity !== 0) return specificity;
         const pDiff = (b.priority || 0) - (a.priority || 0);
         if (pDiff !== 0) return pDiff;
         const aDate = a.createdAt || "";
@@ -683,6 +701,8 @@ function addRule(ruleData = {}, customDir) {
     createdAt: now,
     updatedAt: now,
   };
+  const events = normalizeRuleEvents(ruleData.events);
+  if (events) rule.events = events;
 
   config.rules.push(rule);
   saveRoutingConfig(config, customDir);
@@ -730,6 +750,12 @@ function updateRule(id, updates = {}, customDir) {
 
   if (updates.enabled !== undefined) {
     rule.enabled = Boolean(updates.enabled);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(updates, "events")) {
+    const events = normalizeRuleEvents(updates.events);
+    if (events) rule.events = events;
+    else delete rule.events;
   }
 
   rule.updatedAt = new Date().toISOString();

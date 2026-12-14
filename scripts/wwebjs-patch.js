@@ -181,4 +181,27 @@ function apply() {
   }
 }
 
-apply();
+// whatsapp-web.js 1.34.7 omits the declared MIME type from DownloadManager.
+// Current WhatsApp rejects uncached images/audio as application/octet-stream.
+// https://github.com/wwebjs/whatsapp-web.js/issues/201908
+function patchMediaDownloadSource(source) {
+  const before = "                        type: msg.type,\n                        signal: new AbortController().signal,";
+  const after = "                        type: msg.type,\n                        mimetype: msg.mimetype,\n                        signal: new AbortController().signal,";
+  if (source.includes(after)) return source;
+  if (!source.includes(before)) throw new Error("Unsupported whatsapp-web.js media download layout; inspect compatibility before applying the MIME patch.");
+  return source.replace(before, after);
+}
+
+function applyMediaDownloadPatch() {
+  const file = path.join(__dirname, "..", "node_modules", "whatsapp-web.js", "src", "structures", "Message.js");
+  const source = fs.readFileSync(file, "utf8");
+  const patched = patchMediaDownloadSource(source);
+  if (patched !== source) fs.writeFileSync(file, patched, "utf8");
+  console.log("[wwebjs-patch] media MIME forwarding verified");
+}
+
+if (require.main === module) {
+  apply();
+  applyMediaDownloadPatch();
+}
+module.exports = { patchMediaDownloadSource };

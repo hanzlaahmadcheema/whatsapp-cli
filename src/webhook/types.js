@@ -131,6 +131,9 @@ function normalizeProfile(profile) {
 function sanitizeEndpoint(endpoint, { exposeSecret = false } = {}) {
   if (!endpoint || typeof endpoint !== "object") return null;
   const copy = { ...endpoint };
+  delete copy._setupTransaction;
+  delete copy._completedSetupOperationId;
+  delete copy._rolledBackSetupOperationId;
   copy.profile = normalizeProfile(copy.profile);
   if (!exposeSecret) {
     copy.secret = maskSecret(copy.secret);

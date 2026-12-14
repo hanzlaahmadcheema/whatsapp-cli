@@ -219,6 +219,8 @@ test("scope map: read routes, send routes, admin routes, unknown is null", () =>
     ["GET", "/messages/true_1@c.us_3EB0"],
     ["GET", "/messages/true_1@c.us_3EB0/status"],
     ["GET", "/media/info"],
+    ["GET", "/media/content"],
+    ["GET", "/polls/votes"],
     ["GET", "/media/recent"],
     ["GET", "/media/stats"],
     ["GET", "/queue"],

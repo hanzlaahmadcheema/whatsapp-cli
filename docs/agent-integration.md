@@ -17,7 +17,7 @@ The WhatsApp CLI MCP server uses standard I/O (`stdio`) JSON-RPC communication a
                            ▼
 ┌────────────────────────────────────────────────────────┐
 │           WhatsApp MCP Server (wa mcp)                 │
-│        9 Standard Tools  •  Local Loopback HTTP        │
+│        46 Tools  •  Local Loopback HTTP        │
 └──────────────────────────┬─────────────────────────────┘
                            │ x-wa-token authenticated REST / SSE
                            ▼
@@ -63,7 +63,7 @@ Please set up the WhatsApp CLI and Model Context Protocol (MCP) server for our e
 4. If this agent supports skills, copy `skills/whatsapp/` to our skills directory (or import `skills/whatsapp/SKILL.md` into workspace instructions).
 5. Guide me to run `wa login` in a visible terminal so I can scan the QR code with WhatsApp on my phone.
 6. Once I confirm linking, verify the connection safely by calling the `whatsapp_get_status` tool (confirm state is "ready"). Do NOT send any test messages.
-7. Confirm that all 12 WhatsApp tools are registered and ready for use.
+7. Confirm that all 47 WhatsApp tools are registered and ready for use.
 ```
 
 ---
@@ -83,6 +83,33 @@ Before configuring your agent:
 3. Ensure `wa` is globally available (`npm link` or in your system `PATH`), or note the absolute path to your cloned repository.
 
 ---
+
+## Codex and Generic MCP Client Setup
+
+The WhatsApp CLI MCP process is `wa mcp` (command `wa`, args `["mcp"]`). If `wa` is not on PATH, use command `node` with the absolute path to `src/mcp/index.js`. Set `WA_SESSION` in the MCP server environment to choose the daemon session (default: `session`). The process sends this as `X-WA-Session` to the public API on port 47310. `WA_API_KEY` is optional: when present in the MCP process environment it overrides the locally stored daemon credential. Keep it in the client's private environment settings only; never put a key in command arguments, source files, logs, or a committed workspace config.
+
+**Claude Code:**
+
+```sh
+claude mcp add --transport stdio --env WA_SESSION=session whatsapp -- wa mcp
+```
+
+**Codex CLI:**
+
+```sh
+codex mcp add whatsapp --env WA_SESSION=session -- wa mcp
+```
+
+The Codex config-file equivalent (`~/.codex/config.toml`) is:
+
+```toml
+[mcp_servers.whatsapp]
+command = "wa"
+args = ["mcp"]
+env = { WA_SESSION = "session" }
+```
+
+If using a custom key, add `WA_API_KEY` through the client's private MCP environment configuration; do not add it to the command line. A generic stdio MCP client launches `wa` with argument `mcp`, passes `WA_SESSION` (and optional `WA_API_KEY`) in the child environment, then speaks MCP JSON-RPC over stdin/stdout. The server exposes 47 tools; `skills/whatsapp/references/mcp-tools.md` lists each tool's inputs, result, and upstream error behavior.
 
 ## Agent Configuration Guides
 
@@ -142,6 +169,8 @@ Anthropic's Claude Desktop communicates with local MCP servers via standard I/O.
 
 #### Configuration Snippet
 
+Claude Code command-line setup: `claude mcp add --transport stdio --env WA_SESSION=session whatsapp -- wa mcp`. For the exact environment and Codex configuration, see [Codex and Generic MCP Client Setup](#codex-and-generic-mcp-client-setup). Keep any `WA_API_KEY` in private MCP environment settings; never place it in the command line or committed config.
+
 **macOS / Linux:**
 ```json
 {
@@ -180,7 +209,7 @@ Anthropic's Claude Desktop communicates with local MCP servers via standard I/O.
 #### Verification in Claude Desktop
 1. Completely quit Claude Desktop (Cmd+Q on macOS, or right-click tray icon and Exit on Windows).
 2. Start Claude Desktop.
-3. Look for the hammer / tool icon in the bottom-right corner of the prompt box. You should see `whatsapp` with all 12 tools listed:
+3. Look for the hammer / tool icon in the bottom-right corner of the prompt box. You should see `whatsapp` with all 47 tools listed:
    - `whatsapp_get_status`
    - `whatsapp_list_chats`
    - `whatsapp_list_contacts`
@@ -297,6 +326,17 @@ Antigravity will automatically index `SKILL.md` and `skill.json` to guide the mo
 
 You can connect any custom agent or Python/TypeScript SDK using standard subprocess piping:
 
+The MCP process inherits `WA_SESSION` (defaults to `session`). To use a scoped daemon key, provide `WA_API_KEY` in the agent process environment; never put its literal value in the MCP JSON, command arguments, or prompts. If no environment key is set, the local CLI reads its protected daemon credential store. `wa mcp` runs the MCP server over stdio and uses the daemon on reserved port 47310.
+
+For Codex TOML configuration:
+```toml
+[mcp_servers.whatsapp]
+command = "wa"
+args = ["mcp"]
+[mcp_servers.whatsapp.env]
+WA_SESSION = "session"
+```
+
 #### Python Example (`mcp` SDK)
 ```python
 from mcp import ClientSession, StdioServerParameters
@@ -304,7 +344,8 @@ from mcp.client.stdio import stdio_client
 
 server_params = StdioServerParameters(
     command="wa",
-    args=["mcp"]
+    args=["mcp"],
+    env={"WA_SESSION": "session"}  # WA_API_KEY may be injected by a secret manager.
 )
 
 async def main():

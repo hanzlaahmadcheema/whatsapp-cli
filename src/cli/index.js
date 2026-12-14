@@ -22,7 +22,7 @@ ${pc.bold("Commands:")}
   ${pc.cyan("chat")} <to>            Live stream a specific chat (incoming & outgoing)
   ${pc.cyan("receive")}               Stream incoming messages (Ctrl-C to stop)
   ${pc.cyan("logout")}               Force logout / unlink the device
-  ${pc.cyan("daemon")} [--host <ip>] [--port <n>]  Start the daemon, or show its state
+  ${pc.cyan("daemon")} [--session <name>] [--host <ip>] [--port <port>]  Start the daemon, or show its state
   ${pc.cyan("token")} <show|rotate>   Manage the daemon API key (x-wa-token)
   ${pc.cyan("keys")} <create|list|revoke|rotate>  Manage scoped API keys (read/send/admin)
   ${pc.cyan("sessions")} <list|stop|remove>  Manage named sessions — one WhatsApp number each (Phase 5)

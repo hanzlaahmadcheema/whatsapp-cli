@@ -27,18 +27,23 @@ class WhatsAppMcpClient {
     const d = daemonStore.read();
     if (d && d.host && d.port && d.token) {
       const base = `http://${d.host}:${d.port}`;
+      const token = process.env.WA_API_KEY && process.env.WA_API_KEY.trim() ? process.env.WA_API_KEY : d.token;
       try {
-        const healthRes = await request(base, d.token, "GET", ROUTES.HEALTH, null, { timeout: 1500 });
+        const healthRes = await request(base, token, "GET", ROUTES.HEALTH, null, { timeout: 1500 });
         if (healthRes && healthRes.ok) {
           this.base = base;
-          this.token = d.token;
+          this.token = token;
           this._ensureSseWatcher();
           return { base: this.base, token: this.token };
         }
+        if (process.env.WA_API_KEY) throw new Error("The configured WA_API_KEY was rejected by the WhatsApp daemon.");
       } catch (_) {
+        if (process.env.WA_API_KEY) throw new Error("Could not authenticate to the WhatsApp daemon with WA_API_KEY. Check that the daemon is reachable and the key has read scope.");
         // Fall through to ensureDaemon
       }
     }
+
+    if (process.env.WA_API_KEY) throw new Error("WA_API_KEY is set, but no configured WhatsApp daemon could verify it.");
 
     try {
       const spawned = await ensureDaemon({ healthTimeoutMs: 1500 });
@@ -154,6 +159,77 @@ class WhatsAppMcpClient {
     };
   }
 
+  /** Thin MCP bridge to the daemon's documented public API. */
+  async callPublicApi(path, method = "GET", query = {}, body = undefined) {
+    const allowed = new Set(["/groups", "/polls/votes", "/profile", "/queue", "/queue/retry-failed", "/messages", "/keys", "/send", "/send-audio", "/send-voice-note", "/send-poll", "/search", "/chats", "/contacts", "/history", "/media/info", "/media/recent", "/media/stats", "/media/download", "/chat/archive", "/chat/seen"]);
+    if (!allowed.has(path) && !/^\/(groups|messages|queue|keys|chat)\/[^/]+(\/(participants|add|remove|promote|demote|cancel|status|react|edit|seen|revoke|rotate|typing|recording))?$/.test(path)) {
+      throw new Error("MCP endpoint is outside the documented read/action allowlist.");
+    }
+    const { base, token } = await this.getConnection();
+    const result = await request(base, token, method, path, body, { query, timeout: path.startsWith("/messages") ? 12000 : 10000 });
+    if (!result?.ok) {
+      const error = result?.error || {};
+      const failure = new Error(error.message || `WhatsApp API returned ${result?.status || "an error"}`);
+      failure.code = error.code || "WHATSAPP_API_ERROR";
+      failure.status = result?.status || 502;
+      throw failure;
+    }
+    return result;
+  }
+
+  async getMediaContent(messageId) {
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) throw new Error("A serialized media message ID is required.");
+    const { base, token } = await this.getConnection();
+    const url = new URL("/media/content", base);
+    url.searchParams.set("messageId", messageId.trim());
+    const maxBytes = 16 * 1024 * 1024;
+    return new Promise((resolve, reject) => {
+      const req = http.get(url, { headers: { "x-wa-token": token, "x-wa-session": process.env.WA_SESSION || "session" }, timeout: 60000 }, (res) => {
+        const chunks = [];
+        let size = 0;
+        res.on("error", reject);
+        const fail = (code, message) => {
+          const error = new Error(message);
+          error.code = code;
+          reject(error);
+        };
+        if ((res.statusCode || 500) < 200 || (res.statusCode || 500) >= 300) {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", chunk => { text += chunk; });
+          res.on("end", () => {
+            let payload;
+            try { payload = JSON.parse(text); } catch (_) { payload = null; }
+            fail(payload?.error?.code || `HTTP_${res.statusCode}`, payload?.error?.message || `Media request failed with HTTP ${res.statusCode}.`);
+          });
+          return;
+        }
+        const declaredSize = Number(res.headers["content-length"] || 0);
+        if (declaredSize > maxBytes) {
+          res.destroy();
+          fail("MEDIA_TOO_LARGE", `Media is larger than the MCP preview limit (${maxBytes} bytes). Use whatsapp_download_media to save it locally.`);
+          return;
+        }
+        res.on("data", chunk => {
+          size += chunk.length;
+          if (size > maxBytes) {
+            res.destroy();
+            fail("MEDIA_TOO_LARGE", `Media is larger than the MCP preview limit (${maxBytes} bytes). Use whatsapp_download_media to save it locally.`);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          let filename = "media";
+          try { filename = decodeURIComponent(String(res.headers["x-media-filename"] || "media")); } catch (_) {}
+          resolve({ ok: true, messageId: messageId.trim(), filename, mimetype: res.headers["content-type"] || "application/octet-stream", size, data: Buffer.concat(chunks).toString("base64") });
+        });
+      });
+      req.on("timeout", () => req.destroy(new Error("Media download timed out.")));
+      req.on("error", reject);
+    });
+  }
+
   async listChats(limit = 50) {
     const { base, token } = await this.getConnection();
     const lim = Math.max(1, Math.min(parseInt(limit, 10) || 50, 200));
@@ -212,7 +288,7 @@ class WhatsAppMcpClient {
     };
   }
 
-  async sendMessage(target, message, { quotedMessageId } = {}) {
+  async sendMessage(target, message, { quotedMessageId, options } = {}) {
     if (!target || typeof target !== "string" || !target.trim()) {
       throw new Error("Recipient target is required.");
     }
@@ -239,6 +315,7 @@ class WhatsAppMcpClient {
 
     const payload = { to: jid, message: message.trim() };
     if (quotedMessageId) payload.quotedMessageId = String(quotedMessageId).trim();
+    if (options !== undefined) payload.options = options;
 
     const res = await request(
       base,
@@ -358,7 +435,10 @@ class WhatsAppMcpClient {
       { timeout: 20000 }
     );
     if (!res.ok) {
-      throw new Error(`Mark message seen failed: ${(res.error && res.error.message) || "Unknown error"}`);
+      const error = new Error((res.error && res.error.message) || "Mark message seen failed.");
+      error.code = res.error?.code || "WHATSAPP_API_ERROR";
+      error.status = res.status || 502;
+      throw error;
     }
     return { ok: true, messageId: res.messageId };
   }

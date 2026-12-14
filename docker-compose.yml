@@ -1,29 +1,34 @@
 # whatsapp-cli daemon in public API mode.
 #
 # Usage:
-#   WA_API_KEY=<a-long-random-key> docker compose up -d
+#   WA_API_KEY=<key> WA_TLS_CERT_FILE=/path/to/wa.crt \
+#     WA_TLS_KEY_FILE=/path/to/wa.key docker compose up -d
 #   # then link the account once:
 #   docker compose exec wa node bin/wa.js login
 #
 # The API key is required (compose refuses to start without it). Keep it
 # secret — anyone with it can send WhatsApp messages as the linked account.
-# The daemon listens on 0.0.0.0:3000 inside the container; only expose that
-# port publicly behind HTTPS (see docs/public-api.md, Caddy section).
+# The daemon listens on 0.0.0.0:47310 inside the container and requires TLS.
 
 services:
   wa:
     build: .
     ports:
-      - "3000:3000"
+      - "47310:47310"
     environment:
       WA_HOST: "0.0.0.0"
-      WA_PORT: "3000"
+      WA_PORT: "47310"
+      WA_TLS_CERT: "/run/tls/wa.crt"
+      WA_TLS_KEY: "/run/tls/wa.key"
       WA_API_KEY: "${WA_API_KEY:?WA_API_KEY must be set, e.g. WA_API_KEY=$(openssl rand -hex 32) docker compose up -d}"
     volumes:
       # WhatsApp session (QR link once, then it persists here).
       - wa-auth:/app/.wwebjs_auth
       # Daemon state, including the stored API key.
       - wa-data:/app/.data
+      # Direct public binds require TLS. Set both host file paths before use.
+      - ${WA_TLS_CERT_FILE:?WA_TLS_CERT_FILE must point to a PEM certificate}:/run/tls/wa.crt:ro
+      - ${WA_TLS_KEY_FILE:?WA_TLS_KEY_FILE must point to a PEM private key}:/run/tls/wa.key:ro
     restart: unless-stopped
 
 volumes:

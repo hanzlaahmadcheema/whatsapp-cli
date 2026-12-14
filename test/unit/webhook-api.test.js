@@ -224,6 +224,191 @@ test("Webhook REST API performs CRUD, enforces SSRF policies, and shows secret o
   }
 });
 
+test("setup webhook upsert and rollback are version-checked and preserve concurrent changes", async () => {
+  const tempDir = createTempDir();
+  const token = "auth_tok_setup_webhook_test";
+  const server = new DaemonServer({
+    service: { state: "ready", subscribe: () => () => {} },
+    token,
+    webhookDataDir: tempDir,
+  });
+  const port = await server.start();
+  const headers = { authorization: `Bearer ${token}` };
+  const base = {
+    url: "http://127.0.0.1:47311/api/webhooks/whatsapp/session",
+    name: "QR WhatsApp CRM",
+    events: ["message.received", "message.sent"],
+    security: { allowLocalhost: true, requireHttps: false },
+    routing: { allowlist: ["923266900001"], exclusion: ["923020568468"] },
+  };
+  const createOperationId = "00000000-0000-4000-8000-000000000001";
+  const updateOperationId = "00000000-0000-4000-8000-000000000002";
+
+  try {
+    const created = await makeRequest(port, "POST", "/webhooks/setup", { ...base, expectedUpdatedAt: null, operationId: createOperationId }, headers);
+    assert.equal(created.status, 200);
+    assert.equal(created.body.created, true);
+    assert.equal(created.body.previousEndpoint, null);
+    assert.equal(typeof created.body.endpoint.secret, "string");
+    assert.equal(Object.hasOwn(created.body.endpoint, "_setupTransaction"), false);
+    assert.equal(JSON.stringify(created.body).includes("requestFingerprint"), false);
+    const endpointId = created.body.endpoint.id;
+    const firstVersion = created.body.endpoint.updatedAt;
+    const originalSecret = created.body.endpoint.secret;
+
+    const repeatedCreate = await makeRequest(port, "POST", "/webhooks/setup", { ...base, expectedUpdatedAt: null, operationId: createOperationId }, headers);
+    assert.equal(repeatedCreate.status, 200);
+    assert.equal(repeatedCreate.body.endpoint.id, endpointId);
+    assert.equal(repeatedCreate.body.endpoint.updatedAt, firstVersion);
+    assert.equal(repeatedCreate.body.endpoint.secret, originalSecret);
+    const changedRetry = await makeRequest(port, "POST", "/webhooks/setup", { ...base, expectedUpdatedAt: null, operationId: createOperationId, routing: { allowlist: ["15550000001"], exclusion: [] } }, headers);
+    assert.equal(changedRetry.status, 409);
+    assert.equal(changedRetry.body.error.code, "WEBHOOK_CONFLICT");
+    const finalizedCreate = await makeRequest(port, "POST", "/webhooks/setup/commit", { operationId: createOperationId, endpointId }, headers);
+    assert.equal(finalizedCreate.status, 200);
+    assert.equal((await makeRequest(port, "POST", "/webhooks/setup/commit", { operationId: createOperationId, endpointId }, headers)).status, 200);
+
+    const createConflict = await makeRequest(port, "POST", "/webhooks/setup", { ...base, expectedUpdatedAt: null, operationId: "00000000-0000-4000-8000-000000000003", events: ["poll_vote"] }, headers);
+    assert.equal(createConflict.status, 409);
+    assert.equal(createConflict.body.error.code, "WEBHOOK_CONFLICT");
+
+    const updated = await makeRequest(port, "POST", "/webhooks/setup", { ...base, expectedUpdatedAt: firstVersion, operationId: updateOperationId, events: ["message.received", "poll_vote"] }, headers);
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.created, false);
+    assert.deepEqual(updated.body.previousEndpoint.events, ["message.received", "message.sent"]);
+    assert.notEqual(updated.body.previousEndpoint.secret, originalSecret);
+    assert.equal(updated.body.endpoint.id, endpointId);
+    assert.equal(updated.body.endpoint.secret, originalSecret);
+    assert.deepEqual(updated.body.endpoint.routing, base.routing);
+    const secondVersion = updated.body.endpoint.updatedAt;
+    assert.ok(Date.parse(secondVersion) > Date.parse(firstVersion));
+    const committedUpdate = await makeRequest(port, "POST", "/webhooks/setup/commit", { operationId: updateOperationId, endpointId }, headers);
+    assert.equal(committedUpdate.status, 200);
+
+    const staleUpdate = await makeRequest(port, "POST", "/webhooks/setup", { ...base, expectedUpdatedAt: firstVersion, operationId: "00000000-0000-4000-8000-000000000004", events: ["message.received"] }, headers);
+    assert.equal(staleUpdate.status, 409);
+    const unchanged = await makeRequest(port, "GET", `/webhooks/${endpointId}`, null, headers);
+    assert.deepEqual(unchanged.body.endpoint.events, ["message.received", "message.sent", "poll_vote"]);
+
+    const staleRestore = await makeRequest(port, "PATCH", `/webhooks/${endpointId}`, { events: ["message.received"] }, { ...headers, "if-match": `"${firstVersion}"` });
+    assert.equal(staleRestore.status, 409);
+    const restored = await makeRequest(port, "PATCH", `/webhooks/${endpointId}`, updated.body.previousEndpoint, { ...headers, "if-match": `"${secondVersion}"` });
+    assert.equal(restored.status, 200);
+    assert.deepEqual(restored.body.endpoint.events, ["message.received", "message.sent"]);
+
+    const thirdVersion = restored.body.endpoint.updatedAt;
+    const staleDelete = await makeRequest(port, "DELETE", `/webhooks/${endpointId}`, null, { ...headers, "if-match": `"${secondVersion}"` });
+    assert.equal(staleDelete.status, 409);
+    const deleted = await makeRequest(port, "DELETE", `/webhooks/${endpointId}`, null, { ...headers, "if-match": `"${thirdVersion}"` });
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.deleted, true);
+  } finally {
+    server.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("lost setup acknowledgement replays the same create transaction before rollback", async () => {
+  const tempDir = createTempDir();
+  const token = "auth_tok_setup_lost_ack_test";
+  const server = new DaemonServer({ service: { state: "ready", subscribe: () => () => {} }, token, webhookDataDir: tempDir });
+  const port = await server.start();
+  const headers = { authorization: `Bearer ${token}` };
+  const operationId = "00000000-0000-4000-8000-000000000019";
+  const payload = {
+    url: "http://127.0.0.1:47311/api/webhooks/whatsapp/session",
+    name: "QR WhatsApp CRM",
+    events: ["message.received", "message.sent"],
+    security: { allowLocalhost: true, requireHttps: false },
+    expectedUpdatedAt: null,
+    operationId,
+  };
+  try {
+    // Simulate the CRM losing the successful response after the daemon commits.
+    const firstResponse = await makeRequest(port, "POST", "/webhooks/setup", payload, headers);
+    assert.equal(firstResponse.status, 200);
+    const endpointId = firstResponse.body.endpoint.id;
+
+    const retry = await makeRequest(port, "POST", "/webhooks/setup", payload, headers);
+    assert.equal(retry.status, 200);
+    assert.equal(retry.body.endpoint.id, endpointId);
+    assert.equal(retry.body.endpoint.secret, firstResponse.body.endpoint.secret);
+    assert.equal(retry.body.created, true);
+    assert.equal(retry.body.previousEndpoint, null);
+
+    const rollback = await makeRequest(port, "POST", "/webhooks/setup/rollback", { operationId, endpointId }, headers);
+    assert.equal(rollback.status, 200);
+    assert.equal((await makeRequest(port, "GET", `/webhooks/${endpointId}`, null, headers)).status, 404);
+  } finally {
+    server.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("setup webhook operation rollback is idempotent and refuses concurrent edits", async () => {
+  const tempDir = createTempDir();
+  const token = "auth_tok_setup_rollback_test";
+  const server = new DaemonServer({ service: { state: "ready", subscribe: () => () => {} }, token, webhookDataDir: tempDir });
+  const port = await server.start();
+  const headers = { authorization: `Bearer ${token}` };
+  const url = "http://127.0.0.1:47311/api/webhooks/whatsapp/session";
+  const operationId = "00000000-0000-4000-8000-000000000011";
+  try {
+    const created = await makeRequest(port, "POST", "/webhooks/setup", {
+      url, name: "CRM", events: ["message.received"], security: { allowLocalhost: true, requireHttps: false }, expectedUpdatedAt: null, operationId,
+    }, headers);
+    const id = created.body.endpoint.id;
+    const edit = await makeRequest(port, "PATCH", `/webhooks/${id}`, { name: "Administrator edit" }, headers);
+    assert.equal(edit.status, 200);
+    const conflict = await makeRequest(port, "POST", "/webhooks/setup/rollback", { operationId, endpointId: id }, headers);
+    assert.equal(conflict.status, 409);
+    assert.equal((await makeRequest(port, "GET", `/webhooks/${id}`, null, headers)).body.endpoint.name, "Administrator edit");
+  } finally {
+    server.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("setup rollback restores an updated endpoint and deletes a newly created endpoint idempotently", async () => {
+  const tempDir = createTempDir();
+  const token = "auth_tok_setup_restore_test";
+  const server = new DaemonServer({ service: { state: "ready", subscribe: () => () => {} }, token, webhookDataDir: tempDir });
+  const port = await server.start();
+  const headers = { authorization: `Bearer ${token}` };
+  const url = "http://127.0.0.1:47311/api/webhooks/whatsapp/session";
+  const createId = "00000000-0000-4000-8000-000000000021";
+  const updateId = "00000000-0000-4000-8000-000000000022";
+  try {
+    const created = await makeRequest(port, "POST", "/webhooks/setup", {
+      url, name: "CRM", events: ["message.received"], security: { allowLocalhost: true, requireHttps: false }, expectedUpdatedAt: null, operationId: createId,
+    }, headers);
+    const id = created.body.endpoint.id;
+    const deleted = await makeRequest(port, "POST", "/webhooks/setup/rollback", { operationId: createId, endpointId: id }, headers);
+    assert.equal(deleted.status, 200);
+    assert.equal((await makeRequest(port, "POST", "/webhooks/setup/rollback", { operationId: createId, endpointId: id }, headers)).status, 200);
+    assert.equal((await makeRequest(port, "GET", `/webhooks/${id}`, null, headers)).status, 404);
+
+    const baseline = await makeRequest(port, "POST", "/webhooks", { url, name: "Existing", events: ["message.received", "message.sent"], security: { allowLocalhost: true, requireHttps: false } }, headers);
+    const restoredId = baseline.body.endpoint.id;
+    const baselineSecret = baseline.body.endpoint.secret;
+    const version = baseline.body.endpoint.updatedAt;
+    const update = await makeRequest(port, "POST", "/webhooks/setup", {
+      url, name: "CRM", events: ["poll_vote"], security: { allowLocalhost: true, requireHttps: false }, expectedUpdatedAt: version, operationId: updateId,
+    }, headers);
+    assert.equal(update.status, 200);
+    const restored = await makeRequest(port, "POST", "/webhooks/setup/rollback", { operationId: updateId, endpointId: restoredId }, headers);
+    assert.equal(restored.status, 200);
+    const after = await makeRequest(port, "GET", `/webhooks/${restoredId}`, null, headers);
+    assert.equal(after.body.endpoint.name, "Existing");
+    assert.deepEqual(after.body.endpoint.events, ["message.received", "message.sent"]);
+    assert.notEqual(after.body.endpoint.secret, baselineSecret);
+    assert.ok(after.body.endpoint.secret.endsWith(baselineSecret.slice(-4)));
+  } finally {
+    server.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 // -------------------------------------------------------------
 // 3. Secret Rotation & Endpoint Testing
 // -------------------------------------------------------------

@@ -97,6 +97,7 @@ All outgoing webhook payloads follow a consistent, platform-independent JSON sch
 | `message.ack` | Read receipt or delivery status update for an outbound message | `messageId`, `chatId`, `ack` (1: sent, 2: delivered, 3: read, 4: played), `ackName` (`"sent"`, `"delivered"`, `"read"`) |
 | `message.updated` | Message edited or revoked by sender | `messageId`, `chatId`, `updateType` (`"edit"` or `"revoke"`), `body`, `timestamp` |
 | `interactive_reply` | Inbound reply (`1`, `2`, … or the label text) to an emulated buttons/lists message (Phase 7) | `messageId`, `chatId`, `chatName`, `from`, `senderName`, `body`, `timestamp`, `optionId`, `label`, `originalMessageId` |
+| `poll_vote` | A poll selection update received while the linked WhatsApp session is online | `pollMessageId` (exact serialized ID), `voter` (JID or `null`), `selectedOptions` (`name`, `localId`), `timestamp` (milliseconds or `null`); when privacy redacts data, `voterRedacted` or `contentRedacted` is `true` |
 | `session.state` | Daemon WhatsApp connection state transition | `state` (`"ready"`, `"connecting"`, `"syncing"`, `"logged_out"`, `"error"`), `previousState`, `details` |
 | `webhook.test` | Triggered via `wa webhook test <id>` or `POST /webhooks/:id/test` | `message`, `endpointId`, `endpointName` |
 
@@ -495,6 +496,7 @@ Sender identities are normalized across formats:
 - **Phone Numbers**: Formatted phone numbers (`+1 (555) 234-5678`, `15552345678`) match canonical JIDs (`15552345678@c.us`) and digit strings bidirectionally.
 - **WhatsApp LIDs**: Account LIDs (`123456789012345@lid`) match LID rules.
 - **Group Chats**: In group messages mentioning Tapu, the sender author JID is evaluated for routing.
+- **Poll votes**: The voter JID is evaluated for contact rules and endpoint allowlists, so a vote can route to the subscriber assigned to that voter.
 
 ### CLI Usage
 
@@ -505,6 +507,9 @@ wa webhook route list
 # 2. Add an explicit contact mapping
 wa webhook route add 15551234567 wh_4cd9c471780a6e2385c172b7 --name "VIP Client" --priority 10
 
+# Route only poll votes from this contact to a specific endpoint
+wa webhook route add 923266900001 wh_crm --events poll_vote
+
 # 3. Configure per-endpoint allowlists and exclusions
 wa webhook route endpoint wh_4cd9c471780a6e2385c172b7 --allow 15551111111,15552222222 --exclude 15559999999
 
@@ -514,7 +519,7 @@ wa webhook route fallback wh_0c50b4fb8dfa46146f05c9ed
 # 5. Disable fallback routing
 wa webhook route fallback --disable
 
-# 6. Update or delete an explicit rule
+# 6. Update or delete an explicit rule; --events all removes an event filter
 wa webhook route update route_abc123 --priority 20 --disable
 wa webhook route delete route_abc123
 ```
@@ -524,9 +529,9 @@ wa webhook route delete route_abc123
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/webhooks/routes` | Overview of all explicit rules, endpoint filters, and fallback |
-| `POST` | `/webhooks/routes` | Add explicit contact mapping `{ contact, endpointId, priority, name }` |
+| `POST` | `/webhooks/routes` | Add explicit contact mapping `{ contact, endpointId, priority, name, events? }`; omitted `events` applies to every event |
 | `GET` | `/webhooks/routes/:id` | Get explicit rule details |
-| `PATCH` | `/webhooks/routes/:id` | Update rule properties (`contact`, `endpointId`, `priority`, `enabled`) |
+| `PATCH` | `/webhooks/routes/:id` | Update rule properties (`contact`, `endpointId`, `priority`, `enabled`, `events`); event-specific rules override generic contact rules, and `events: null` removes the filter |
 | `DELETE` | `/webhooks/routes/:id` | Delete routing rule |
 | `GET` | `/webhooks/routes/fallback` | Get fallback endpoint configuration |
 | `POST` | `/webhooks/routes/fallback` | Set fallback endpoint `{ endpointId, enabled }` |

@@ -42,7 +42,9 @@ WORKDIR /app
 
 ENV PUPPETEER_CACHE_DIR=/app/.cache/puppeteer \
     WA_HOST=0.0.0.0 \
-    WA_PORT=3000
+    WA_PORT=47310 \
+    WA_TLS_CERT=/run/tls/wa.crt \
+    WA_TLS_KEY=/run/tls/wa.key
 
 COPY package.json package-lock.json ./
 COPY scripts/ ./scripts/
@@ -57,6 +59,6 @@ COPY . .
 # Session (.wwebjs_auth) and daemon state (.data) must survive restarts.
 VOLUME ["/app/.wwebjs_auth", "/app/.data"]
 
-EXPOSE 3000
+EXPOSE 47310
 
 CMD ["node", "src/daemon/index.js", "--foreground"]

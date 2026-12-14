@@ -11,6 +11,34 @@ const { TOKEN_HEADER } = require("../../src/ipc/token");
 const { paths } = require("../../src/config/paths");
 const fs = require("fs");
 
+test("client preserves modern serialized message keys for native media and poll operations", async () => {
+  const { WhatsAppClient } = require("../../src/whatsapp/client");
+  const raw = new EventEmitter();
+  const exactId = "false_987654@lid_MESSAGE";
+  raw.getMessageById = async (id) => id === "missing" ? null : ({
+    id: { $1: id },
+    downloadMedia() { return this.id._serialized; },
+    async getPollVotes() { return (await raw.getMessageById(this.id._serialized)).id._serialized; },
+  });
+  const wrapper = new WhatsAppClient();
+  wrapper.attachEvents(raw);
+  const message = await raw.getMessageById(exactId);
+  assert.equal(message.downloadMedia(), exactId);
+  assert.equal(await message.getPollVotes(), exactId);
+  assert.equal(await raw.getMessageById("missing"), null);
+  let incoming;
+  wrapper.on("message", (value) => { incoming = value; });
+  raw.emit("message", { id: { $1: exactId } });
+  assert.equal(incoming.id._serialized, exactId);
+  raw.emit("message", { id: { _serialized: "existing", $1: "different" } });
+  assert.equal(incoming.id._serialized, "existing");
+  let update;
+  wrapper.on("vote_update", (value) => { update = value; });
+  raw.emit("vote_update", { parentMessage: { id: { $1: exactId } }, parentMsgKey: { $1: exactId } });
+  assert.equal(update.parentMessage.id._serialized, exactId);
+  assert.equal(update.parentMsgKey._serialized, exactId);
+});
+
 function makeMockClient() {
   const mock = new EventEmitter();
   mock.initialize = async () => {};
@@ -229,13 +257,21 @@ test("daemon immediately delivers current state and cached QR to /login SSE subs
   const base = `http://127.0.0.1:${port}`;
   const token = server.token;
 
-  // Verify /status contains the QR
+  // Read-scoped status must not expose a device-link QR.
   const statusRes = await fetch(base + "/status", {
     headers: { [TOKEN_HEADER]: token },
   }).then((r) => r.json());
   assert.equal(statusRes.ok, true);
   assert.equal(statusRes.state, STATE.LINKING);
-  assert.equal(statusRes.qr, "test-qr-12345");
+  assert.equal("qr" in statusRes, false);
+
+  const { plaintext: readKey } = server.apiKeyStore.create({ name: "status reader", scope: "read" });
+  const readStatus = await fetch(base + "/status", { headers: { [TOKEN_HEADER]: readKey } }).then((r) => r.json());
+  assert.equal(readStatus.ok, true);
+  assert.equal("qr" in readStatus, false);
+  const readLogin = await fetch(base + "/login", { headers: { [TOKEN_HEADER]: readKey } });
+  assert.equal(readLogin.status, 403);
+  await readLogin.body.cancel();
 
   // Verify /login SSE immediately sends state and qr
   const events = [];

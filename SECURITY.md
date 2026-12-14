@@ -5,7 +5,7 @@
 WhatsApp CLI is designed from the ground up as a **strictly local-first, privacy-respecting tool**.
 
 ### 1. Loopback-Only IPC Binding
-The background daemon listens exclusively on the loopback interface (`127.0.0.1`). It never binds to `0.0.0.0` or accepts inbound traffic from external network interfaces.
+The background daemon defaults to loopback (`127.0.0.1`) on reserved port `47310`. Binding to `0.0.0.0` is allowed only with a TLS certificate and private key; do not expose plain HTTP on a public interface.
 
 ### 2. Ephemeral Daemon Authentication Tokens
 Every time the WhatsApp daemon starts:

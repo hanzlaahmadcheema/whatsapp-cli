@@ -21,6 +21,7 @@ const WEBHOOK_EVENTS = Object.freeze([
   // emulated buttons/lists message, normalised to {optionId, label,
   // originalMessageId} plus the message fields (see docs/public-api.md).
   "interactive_reply",
+  "poll_vote",
   "session.state",
   "session.qr",
   // Phase 3 — session health alerts (emitted on disconnect, QR required,

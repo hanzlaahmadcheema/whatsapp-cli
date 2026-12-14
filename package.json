@@ -1,7 +1,7 @@
 {
   "name": "whatsapp-cli",
   "version": "1.0.0",
-  "description": "Scriptable WhatsApp CLI, background daemon, 9-tool Model Context Protocol (MCP) server, and portable Agent Skill for AI assistants.",
+  "description": "Scriptable WhatsApp CLI, background daemon, 47-tool Model Context Protocol (MCP) server, and portable Agent Skill for AI assistants.",
   "main": "src/cli/index.js",
   "bin": {
     "wa": "bin/wa.js"

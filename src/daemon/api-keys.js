@@ -256,6 +256,8 @@ function requiredScope(method, pathname) {
       pathname === "/receive" ||
       pathname === "/groups" ||
       pathname === "/media/info" ||
+      pathname === "/media/content" ||
+      pathname === "/polls/votes" ||
       pathname === "/media/recent" ||
       pathname === "/media/stats" ||
       pathname === "/profile"

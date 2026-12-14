@@ -28,6 +28,8 @@ const {
   normalizeContact,
   extractSenderIdentifiers,
   matchesContact,
+  resolveDestinations,
+  createEmptyRoutingConfig,
 } = require("../../src/webhook");
 
 function createTempDir(prefix = "wa-webhook-routing-test-") {
@@ -1229,6 +1231,104 @@ test("19. REST API supports managing blocked contacts and toggling blockBots", a
     const getBotRes = await makeRequest(port, "GET", "/webhooks/routes/block-bots", null, authHeader);
     assert.equal(getBotRes.status, 200);
     assert.equal(getBotRes.body.blockBots, false);
+  } finally {
+    await server.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+
+test("poll vote contact routing matches the voter for an endpoint allowlist", () => {
+  const endpoint = { id: "poll-listener", events: ["poll_vote"] };
+  const voter = "923266900001@c.us";
+  const routingConfig = createEmptyRoutingConfig();
+  routingConfig.endpointRules[endpoint.id] = { allowlist: [voter], exclusion: [] };
+
+  const destinations = resolveDestinations({
+    event: "poll_vote",
+    data: { pollMessageId: "poll-id", voter, selectedOptions: [{ name: "Yes", localId: 0 }] },
+  }, [endpoint], null, { routingConfig });
+
+  assert.deepEqual(destinations.map((item) => item.id), [endpoint.id]);
+});
+
+test("event-scoped contact rules override generic routes only for their events", () => {
+  const tempDir = createTempDir("wa-webhook-event-route-test-");
+  try {
+    const voter = "923266900001@c.us";
+    const generalEndpoint = createEndpoint({
+      url: "https://general.example.com/webhook",
+      events: ["message.received", "poll_vote"],
+    }, tempDir);
+    const crmEndpoint = createEndpoint({
+      url: "https://crm.example.com/webhook",
+      events: ["message.received", "poll_vote"],
+    }, tempDir);
+    addRule({ contact: voter, endpointId: generalEndpoint.id }, tempDir);
+    const pollRule = addRule({
+      contact: voter,
+      endpointId: crmEndpoint.id,
+      events: ["poll_vote"],
+      priority: -10,
+    }, tempDir);
+    const endpoints = [generalEndpoint, crmEndpoint];
+
+    const pollDestinations = resolveDestinations({
+      event: "poll_vote",
+      data: { voter, pollMessageId: "poll-id" },
+    }, endpoints, tempDir);
+    assert.deepEqual(pollDestinations.map((endpoint) => endpoint.id), [crmEndpoint.id]);
+
+    const messageDestinations = resolveDestinations({
+      event: "message.received",
+      data: { from: voter, messageId: "message-id" },
+    }, endpoints, tempDir);
+    assert.deepEqual(messageDestinations.map((endpoint) => endpoint.id), [generalEndpoint.id]);
+
+    assert.throws(() => addRule({
+      contact: voter,
+      endpointId: crmEndpoint.id,
+      events: ["invented.event"],
+    }, tempDir), /supported webhook events/);
+    const cleared = updateRule(pollRule.id, { events: null }, tempDir);
+    assert.equal(Object.hasOwn(cleared, "events"), false);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("REST contact routes accept event filters, validate events, and clear filters", async () => {
+  const tempDir = createTempDir("wa-webhook-event-route-api-test-");
+  const token = "auth_token_event_route_test";
+  const server = new DaemonServer({
+    service: { state: "ready", subscribe: () => () => {} },
+    token,
+    webhookDataDir: tempDir,
+  });
+  const port = await server.start();
+  const authHeader = { authorization: `Bearer ${token}` };
+
+  try {
+    const general = createEndpoint({ url: "https://general-api.example.com/hook", events: ["message.received", "poll_vote"] }, tempDir);
+    const crm = createEndpoint({ url: "https://crm-api.example.com/hook", events: ["message.received", "poll_vote"] }, tempDir);
+    const voter = "923266900001@c.us";
+
+    const generalRule = await makeRequest(port, "POST", "/webhooks/routes", { contact: voter, endpointId: general.id }, authHeader);
+    assert.equal(generalRule.status, 201);
+    const scopedRule = await makeRequest(port, "POST", "/webhooks/routes", { contact: voter, endpointId: crm.id, events: ["poll_vote"] }, authHeader);
+    assert.equal(scopedRule.status, 201);
+    assert.deepEqual(scopedRule.body.rule.events, ["poll_vote"]);
+
+    assert.deepEqual(resolveDestinations({ event: "poll_vote", data: { voter } }, [general, crm], tempDir).map((item) => item.id), [crm.id]);
+    assert.deepEqual(resolveDestinations({ event: "message.received", data: { from: voter } }, [general, crm], tempDir).map((item) => item.id), [general.id]);
+
+    const invalid = await makeRequest(port, "POST", "/webhooks/routes", { contact: voter, endpointId: crm.id, events: ["not_a_webhook_event"] }, authHeader);
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error.code, "VALIDATION_ERROR");
+
+    const cleared = await makeRequest(port, "PATCH", `/webhooks/routes/${scopedRule.body.rule.id}`, { events: null }, authHeader);
+    assert.equal(cleared.status, 200);
+    assert.equal(Object.hasOwn(cleared.body.rule, "events"), false);
   } finally {
     await server.stop();
     fs.rmSync(tempDir, { recursive: true, force: true });

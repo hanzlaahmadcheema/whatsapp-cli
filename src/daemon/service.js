@@ -310,6 +310,24 @@ class WhatsAppService extends EventEmitter {
         this.handleAck(msg, ack);
       } catch (_) {}
     });
+    client.on("vote_update", (vote) => {
+      try {
+        const pollMessageId = vote.parentMessage?.id?._serialized || vote.parentMsgKey?._serialized;
+        if (!pollMessageId) return;
+        const voter = typeof vote.voter === "string"
+          ? vote.voter
+          : typeof vote.voter?._serialized === "string"
+            ? vote.voter._serialized
+            : null;
+        this.broadcast({
+          event: "poll_vote",
+          pollMessageId,
+          voter,
+          selectedOptions: Array.isArray(vote.selectedOptions) ? vote.selectedOptions : [],
+          timestamp: vote.interractedAtTs || null,
+        });
+      } catch (_) {}
+    });
   }
 
   async start() {
@@ -1066,8 +1084,14 @@ class WhatsAppService extends EventEmitter {
   // lastMessage}. participantsCount is null when the client did not
   // hydrate group metadata for that chat.
   _groupSummary(chat) {
-    const participants =
-      chat.participants || (chat.groupMetadata && chat.groupMetadata.participants) || null;
+    let participants = null;
+    try {
+      participants = chat.participants || (chat.groupMetadata && chat.groupMetadata.participants) || null;
+    } catch {
+      // GroupChat.participants is a getter over groupMetadata and can throw
+      // while WhatsApp has not hydrated metadata. Keep the summary readable
+      // and represent the participant count as unknown.
+    }
     return {
       id: (chat.id && (chat.id._serialized || chat.id)) || "",
       name: chat.name || chat.formattedTitle || "",
@@ -1084,12 +1108,17 @@ class WhatsAppService extends EventEmitter {
   }
 
   async getGroups({ limit = 50 } = {}) {
-    if (this.state !== STATE.READY || !this.client || typeof this.client.getChats !== "function") {
-      return [];
+    if (this.state !== STATE.READY) {
+      return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
+    }
+    if (!this.client || typeof this.client.getChats !== "function") {
+      return fail("NO_CLIENT", "Daemon has no active client (" + this.state + ").");
     }
     try {
       const chats = await this.withClient("getGroups", () => this.client.getChats());
-      if (!Array.isArray(chats)) return [];
+      if (!Array.isArray(chats)) {
+        return fail("INVALID_GROUPS_RESPONSE", "WhatsApp returned an invalid group list. Check the connection and try again.");
+      }
       return chats
         .filter((c) => c.isGroup)
         .slice(0, Math.max(1, Math.min(limit || 50, 200)))
@@ -1099,7 +1128,7 @@ class WhatsAppService extends EventEmitter {
         this.lastError = "getGroups failed: WhatsApp page reloaded — reconnecting";
         await this.recoverFromFrameFailure("getGroups");
       }
-      return [];
+      return fail("GROUPS_UNAVAILABLE", "WhatsApp groups could not be loaded. Check the connection and try again.");
     }
   }
 
@@ -1120,8 +1149,8 @@ class WhatsAppService extends EventEmitter {
     let chat = null;
     try {
       chat = await this.withClient("getGroupById", () => client.getChatById(groupId));
-    } catch (err) {
-      return fail("NOT_FOUND", `Group with ID "${groupId}" was not found (${err && err.message ? err.message : err}).`);
+    } catch {
+      return fail("GROUPS_UNAVAILABLE", "WhatsApp could not load this group. Check the connection and try again.");
     }
     if (!chat) return fail("NOT_FOUND", `Group with ID "${groupId}" was not found.`);
     if (!chat.isGroup) {
@@ -1147,8 +1176,15 @@ class WhatsAppService extends EventEmitter {
   async getGroupParticipants(groupId) {
     const chat = await this._getGroupChat(groupId);
     if (chat && chat.ok === false) return chat;
-    const participants =
-      chat.participants || (chat.groupMetadata && chat.groupMetadata.participants) || [];
+    let participants;
+    try {
+      participants = chat.participants || (chat.groupMetadata && chat.groupMetadata.participants);
+    } catch {
+      return fail("GROUP_PARTICIPANTS_UNAVAILABLE", "WhatsApp has not provided this group's participant list. Check again when the group finishes syncing.");
+    }
+    if (!Array.isArray(participants)) {
+      return fail("GROUP_PARTICIPANTS_UNAVAILABLE", "WhatsApp has not provided this group's participant list. Check again when the group finishes syncing.");
+    }
     const list = (Array.isArray(participants) ? participants : []).map((p) => {
       const id = (p.id && (p.id._serialized || p.id)) || String(p.id || "");
       const name =
@@ -1590,6 +1626,29 @@ class WhatsAppService extends EventEmitter {
       return ok(saved);
     } catch (err) {
       return fail("DOWNLOAD_FAILED", err.message || String(err));
+    }
+  }
+
+  async getPollVotes({ messageId }) {
+    if (!messageId) return fail("BAD_REQUEST", "`messageId` is required.");
+    if (this.state !== STATE.READY || !this.client) return fail("NOT_READY", "WhatsApp daemon is not ready yet.");
+    try {
+      const message = await this.withClient("getMessageById", () => this.client.getMessageById(messageId));
+      if (!message) return fail("NOT_FOUND", `Message with ID "${messageId}" was not found.`);
+      if (message.type !== "poll_creation" || typeof message.getPollVotes !== "function") {
+        return fail("NOT_SUPPORTED", "This message is not a poll or this WhatsApp client cannot read poll votes.");
+      }
+      const votes = await this.withClient("getPollVotes", () => message.getPollVotes(), 30000);
+      return ok({
+        pollMessageId: messageId,
+        votes: votes.map((vote) => ({
+          voter: vote.voter || null,
+          selectedOptions: Array.isArray(vote.selectedOptions) ? vote.selectedOptions : [],
+          timestamp: vote.interractedAtTs || null,
+        })),
+      });
+    } catch (err) {
+      return fail("POLL_VOTES_FAILED", err.message || String(err));
     }
   }
 

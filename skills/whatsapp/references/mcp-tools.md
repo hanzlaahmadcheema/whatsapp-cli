@@ -1,10 +1,10 @@
 # WhatsApp MCP Tools Reference
 
-This document provides complete parameter schemas, constraints, return structures, and error codes for all 17 tools exposed by the WhatsApp Model Context Protocol (MCP) server.
+This document describes the original MCP tools and the additional public-API tools. The server exposes 47 tools in total: 18 established tools and 29 tools added for documented daemon API coverage.
 
 All tools communicate locally with the background WhatsApp daemon over loopback HTTP and return structured JSON responses.
 
-Count verified against `src/mcp/tools.js` (`registerTools`): 17 `server.tool(...)` registrations. The sections below keep the original documentation numbering for the first 12 tools; tools 13–17 are the ones added in later phases, in code order.
+The initial sections below preserve prior reference content. `whatsapp_get_transcript` is documented in §18; the additional API tools are listed in §19–§47.
 
 Tool index (code order in `src/mcp/tools.js`):
 1. `whatsapp_get_status` · 2. `whatsapp_list_chats` · 3. `whatsapp_list_contacts` · 4. `whatsapp_get_chat_history` · 5. `whatsapp_send_message` (now with optional `quotedMessageId`) · 6. `whatsapp_mark_seen` · 7. `whatsapp_react_to_message` · 8. `whatsapp_edit_message` · 9. `whatsapp_delete_message` · 10. `whatsapp_mark_message_seen` (NOT SUPPORTED — see §17) · 11. `whatsapp_get_recent_messages` · 12. `whatsapp_send_image` · 13. `whatsapp_send_document` · 14. `whatsapp_get_recent_media` · 15. `whatsapp_download_media` · 16. `whatsapp_get_media_info` · 17. `whatsapp_search`
@@ -514,3 +514,51 @@ whatsapp-web.js 1.34.7 only exposes chat-level `Client.sendSeen(chatId)` — the
 | `INVALID_QUOTED_MESSAGE` | `quotedMessageId` passed to `whatsapp_send_message` is malformed or unknown. | Check the serialized message ID; nothing was sent. |
 | `NOT_SUPPORTED` (409) | The requested action is not available in whatsapp-web.js 1.34.7 — e.g. `whatsapp_mark_message_seen` (per-message seen), editing a message that is not your own / outside the edit window, or a client build without reactions/edit/delete. | Use the documented alternative (`whatsapp_mark_seen` for chat-level seen); do not retry the same call. |
 | `REACT_FAILED` / `EDIT_FAILED` / `DELETE_FAILED` | The underlying whatsapp-web.js call failed. | Check the daemon state with `whatsapp_get_status` and retry once; report the message if it persists. |
+
+## 18. `whatsapp_get_transcript`
+
+Reads a transcript previously created by the daemon transcription feature.
+
+| Input | Type | Required | Result |
+| --- | --- | --- | --- |
+| `messageId` | string | Yes | `GET /transcription/:messageId`; returns the stored transcript or the daemon's exact error. |
+
+## 19–47. Additional public API tools
+
+These tools pass through the existing daemon REST API. Outputs are the documented JSON response for that endpoint; API failures include the upstream `error.code` and `error.message`. They do not reimplement WhatsApp behavior.
+
+| Tool | Inputs | Endpoint and result |
+| --- | --- | --- |
+| `whatsapp_get_media_stats` | none | `GET /media/stats`; cached-media storage statistics |
+| `whatsapp_list_groups` | `limit?` (1–200) | `GET /groups`; group metadata list |
+| `whatsapp_get_group` | exact `groupId` | `GET /groups/:id`; group metadata |
+| `whatsapp_get_group_participants` | exact `groupId` | `GET /groups/:id/participants`; participant list |
+| `whatsapp_add_group_participants` | `groupId`, `numbers[]` | `POST /groups/:id/add`; per-number outcomes |
+| `whatsapp_remove_group_participants` | `groupId`, `numbers[]` | `POST /groups/:id/remove`; per-number outcomes |
+| `whatsapp_promote_group_participants` | `groupId`, `numbers[]` | `POST /groups/:id/promote`; per-number outcomes |
+| `whatsapp_demote_group_participants` | `groupId`, `numbers[]` | `POST /groups/:id/demote`; per-number outcomes |
+| `whatsapp_get_message` | serialized `messageId` | `GET /messages/:id`; stored message |
+| `whatsapp_replay_messages` | `since?`, exact `chatId?`, `limit?` (1–100), `offset?` | `GET /messages`; retained messages and paging |
+| `whatsapp_get_delivery_status` | serialized outbound `messageId` | `GET /messages/:id/status`; delivery state |
+| `whatsapp_get_poll_votes` | poll `messageId` | `GET /polls/votes`; real votes, or honest `NOT_SUPPORTED` |
+| `whatsapp_get_profile` | none | `GET /profile`; account fields or upstream `NOT_SUPPORTED` |
+| `whatsapp_set_profile` | optional `name`, `about` | `POST /profile`; update result or upstream `NOT_SUPPORTED` |
+| `whatsapp_set_typing` | exact `chatId`, `typing` boolean | `POST /chat/:id/typing`; result or upstream error |
+| `whatsapp_set_recording` | exact `chatId`, `recording` boolean | `POST /chat/:id/recording`; result or upstream error |
+| `whatsapp_archive_chat` | exact `chatId`, `archived` boolean | `POST /chat/archive`; archive state |
+| `whatsapp_get_queue` | `status?` | `GET /queue`; queue rows or `QUEUE_DISABLED` |
+| `whatsapp_get_queue_item` | `queueId` | `GET /queue/:id`; queue item or not found |
+| `whatsapp_get_media_content` | serialized media `messageId` | `GET /media/content`; image/audio content or embedded resource up to 16 MB; larger media returns `MEDIA_TOO_LARGE` |
+| `whatsapp_cancel_queued_message` | `queueId` | `POST /queue/:id/cancel`; cancellation or conflict |
+| `whatsapp_retry_failed_messages` | none | `POST /queue/retry-failed`; retry result |
+| `whatsapp_send_audio` | `target`, local `filePath`, optional `mimetype`, `filename`, `caption` | `POST /send-audio`; message result |
+| `whatsapp_send_voice_note` | `target`, local `filePath`, optional `mimetype`, `filename` | `POST /send-voice-note`; voice-note result |
+| `whatsapp_send_poll` | `target`, `question`, 2–12 `options`, `allowMultiple?` | `POST /send-poll`; sent poll/message ID |
+| `whatsapp_create_scoped_key` | `name`, scope (`read`/`send`/`admin`), optional `session` | `POST /keys`; key secret returned once, never log it |
+| `whatsapp_list_scoped_keys` | none | `GET /keys`; metadata only, no secrets |
+| `whatsapp_revoke_scoped_key` | `keyId` | `POST /keys/:id/revoke`; revoked status |
+| `whatsapp_rotate_scoped_key` | `keyId` | `POST /keys/:id/rotate`; new secret returned once |
+
+`whatsapp_send_message` also accepts `options` for numbered-choice buttons (1–3 entries) or lists (1–10 rows). The daemon sends a numbered text interaction and tracks replies; it does not claim native WhatsApp buttons or lists. `whatsapp_download_media` saves media on the MCP host and returns its local file path and metadata. An MCP client on another computer cannot open that path unless the host shares it. `whatsapp_get_media_content` returns actual bytes using MCP image/audio/resource content, capped at 16 MB. The MCP intentionally omits destructive `POST /media/clean` and admin webhook-management routes; those remain available through the CLI/API with their existing admin authorization.
+
+Session selection is through the MCP process environment (`WA_SESSION`; default `session`), matching the daemon's `X-WA-Session` header. There is no public REST endpoint for listing/switching the CLI's local session stores, so no session-management tool is fabricated. `WA_API_KEY`, when present in the MCP process environment, is used instead of the stored default daemon token; the MCP config must not contain a literal key. Without it, the CLI uses its local daemon credential store.

@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert");
-const { EventEmitter } = require("events");
+const { EventEmitter, once } = require("events");
 
 const { Controller } = require("../../src/daemon/controller");
 const { WhatsAppClient } = require("../../src/whatsapp/client");
@@ -76,7 +76,7 @@ test("Controller schedules reconnect on transient disconnect", async () => {
   ctrl.stop();
 });
 
-test("Controller re-arms backoff when initialize hangs (laptop sleep)", async () => {
+test("Controller re-arms backoff when initialize hangs (laptop sleep)", async (t) => {
   const mock = makeMockClient({ hangInitialize: true });
   installMockFactory(mock);
   // Tiny timeouts so the hung init exhausts quickly in-test.
@@ -85,6 +85,7 @@ test("Controller re-arms backoff when initialize hangs (laptop sleep)", async ()
     initTimeoutMs: 30,
     backoffBaseMs: 10,
   });
+  t.after(() => ctrl.stop());
   let reconnects = 0;
   let errors = 0;
   ctrl.on("reconnect", () => reconnects++);
@@ -93,11 +94,13 @@ test("Controller re-arms backoff when initialize hangs (laptop sleep)", async ()
   // and forget (matching daemon/index.js) and swallow the expected rejection.
   void ctrl.start().catch(() => {});
 
+  const failedAttempt = once(ctrl, "reconnect_error", { signal: AbortSignal.timeout(3000) });
   mock.emit("disconnected");
-  await new Promise((r) => setTimeout(r, 5));
   // The reconnect must fire even though initialize() never settles.
   assert.equal(reconnects, 1, "a reconnect attempt was scheduled");
-  await new Promise((r) => setTimeout(r, 150));
+  // Wait for the behavior, not 150ms of wall time: concurrent full-suite
+  // execution can delay the nested destroy/initialize timers beyond that.
+  await failedAttempt;
   // Without the hang-guard, reconnect_error never fires and the daemon
   // silently stays "connecting" forever — exactly the sleep/wake stall.
   assert.ok(errors >= 1, "hung initialize surfaced as reconnect_error");

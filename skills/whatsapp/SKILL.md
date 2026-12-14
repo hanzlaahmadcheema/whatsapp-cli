@@ -7,7 +7,7 @@ description: Control WhatsApp via the WhatsApp CLI Model Context Protocol (MCP) 
 
 This skill guides autonomous agents and AI coding assistants in interacting with WhatsApp through the WhatsApp CLI Model Context Protocol (MCP) server.
 
-The server exposes 12 specialized tools that interface with a long-running, token-authenticated local daemon backed by Puppeteer and `whatsapp-web.js`.
+The server exposes 47 tools that interface with a long-running, token-authenticated local daemon backed by Puppeteer and `whatsapp-web.js`.
 
 ---
 
@@ -55,6 +55,7 @@ Always call `whatsapp_get_status` before performing read/write operations:
 | `whatsapp_get_recent_media` | List incoming images & documents | `chatId`, `type` (image/doc/all), `limit`, `sinceTimestamp` | `{ ok, count, media: [...] }` |
 | `whatsapp_download_media` | Download attachment by message ID | `messageId`, `outputDir`, `filename` | `{ ok, messageId, filePath, filename, mimetype, size, caption, cached }` |
 | `whatsapp_get_media_info` | Inspect media metadata | `messageId` | `{ ok, media: { messageId, type, mimetype, filename, filesize, caption, downloaded, filePath } }` |
+| `whatsapp_get_media_stats` | Read cached-media storage statistics | None | `{ ok, stats: ... }` |
 | `whatsapp_mark_seen` | Mark a chat as read | `target` | `{ ok, chatId }` |
 | `whatsapp_get_recent_messages` | Read incoming SSE ring buffer | `limit` (max 100), `sinceTimestamp`, `chatId` | `{ ok, bufferedTotal, count, messages: [...] }` |
 

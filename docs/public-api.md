@@ -1,7 +1,7 @@
 # Public API — expose the wa daemon over HTTPS with an API key
 
-By default the wa daemon is local-first: it listens on `127.0.0.1` with a
-random port and an auto-generated token, and only the local `wa` CLI and MCP
+By default the wa daemon is local-first: it listens on `127.0.0.1:47310`
+with an auto-generated token, and only the local `wa` CLI and MCP
 server talk to it. Public API mode turns the same daemon into a key-guarded
 HTTP(S) API that anyone can call from anywhere — the universal way to use
 `wa` from another machine, a server, or someone else's app.
@@ -24,10 +24,10 @@ just sends and reads as that account.
 export WA_API_KEY="$(openssl rand -hex 32)"
 
 # 2. Start the daemon on all interfaces, fixed port.
-wa daemon --host 0.0.0.0 --port 3000
+wa daemon --host 0.0.0.0 --port 47310 --tls-cert /etc/ssl/certs/wa.crt --tls-key /etc/ssl/private/wa.key
 
 # 3. Call it from anywhere.
-curl -X POST https://your-host:3000/send \
+curl -X POST https://your-host:47310/send \
   -H "x-wa-token: $WA_API_KEY" \
   -H "content-type: application/json" \
   -d '{"to": "15551234567@c.us", "message": "Hello from the API"}'
@@ -37,8 +37,10 @@ Base URL format: `http(s)://<host>:<port>`. Every request must carry the
 key, either as the `x-wa-token` header or as `Authorization: Bearer <key>`.
 Without it (or with a wrong one) the daemon answers `401 UNAUTHORIZED`.
 
-No flags and no env vars means the old behaviour: loopback only, random
-port, auto-generated token.
+No flags and no env vars means loopback only on reserved port `47310`, with
+an auto-generated token. The default `session` cannot move to another port.
+A named session may use its own free port from `1024`–`65535`; do not use
+`3000`, `3001`, or the CRM's `47311`. Keep the default session on `47310`.
 
 ---
 
@@ -47,7 +49,7 @@ port, auto-generated token.
 | Setting | Flag | Env var | Default |
 | --- | --- | --- | --- |
 | Listen host | `--host` | `WA_HOST` | `127.0.0.1` |
-| Listen port | `--port` | `WA_PORT` | random (`0`) |
+| Listen port | `--port` | `WA_PORT` | `47310` for default session; named sessions may choose another free port |
 | API key | — | `WA_API_KEY` | auto-generated, stored in `.data/daemon.json` |
 | TLS cert (PEM) | `--tls-cert` | `WA_TLS_CERT` | — |
 | TLS key (PEM) | `--tls-key` | `WA_TLS_KEY` | — |
@@ -87,14 +89,14 @@ wa token rotate   # generate a new key (restart the daemon to apply it)
 Serve HTTPS directly from the daemon:
 
 ```bash
-wa daemon --host 0.0.0.0 --port 3000 \
+wa daemon --host 0.0.0.0 --port 47310 \
   --tls-cert /etc/ssl/certs/wa.crt --tls-key /etc/ssl/private/wa.key
-# or: WA_TLS_CERT=... WA_TLS_KEY=... wa daemon --host 0.0.0.0 --port 3000
+# or: WA_TLS_CERT=... WA_TLS_KEY=... wa daemon --host 0.0.0.0 --port 47310
 ```
 
-Setting only one of cert/key fails loudly at startup. The daemon reads the
-files at startup; if they cannot be read it refuses to start with a clear
-error. For a self-signed certificate, clients must opt out of verification
+Binding to `0.0.0.0` without both TLS files fails at startup. The daemon
+reads the files at startup; if they cannot be read it refuses to start with
+a clear error. For a self-signed certificate, clients must opt out of verification
 (e.g. `curl -k`); see the Caddy section for the recommended setup instead.
 
 ### Reverse proxy (recommended public path)
@@ -104,7 +106,7 @@ HTTPS. A ready-made `Caddyfile.example` ships in the repo root:
 
 ```bash
 # Terminal 1: daemon stays local-only (the default).
-wa daemon --port 3000
+wa daemon --host 127.0.0.1 --port 47310
 
 # Terminal 2: point your domain's DNS at this machine, then:
 caddy run --config Caddyfile.example --adapter caddyfile
@@ -116,13 +118,17 @@ Firewall the daemon port so it is only reachable through Caddy.
 ### Docker
 
 ```bash
-WA_API_KEY="$(openssl rand -hex 32)" docker compose up -d
+WA_API_KEY="$(openssl rand -hex 32)" \
+WA_TLS_CERT_FILE=/path/to/wa.crt WA_TLS_KEY_FILE=/path/to/wa.key \
+  docker compose up -d
 docker compose exec wa node bin/wa.js login   # link the account once
 ```
 
 The compose file builds the image (`Dockerfile`), persists the session in
 named volumes (`wa-auth`, `wa-data`), and refuses to start without
-`WA_API_KEY`. The image reproduces a local install: `npm ci` runs the
+`WA_API_KEY`, `WA_TLS_CERT_FILE`, and `WA_TLS_KEY_FILE`. The certificate and
+key files are mounted read-only; the container binds `0.0.0.0:47310` with
+TLS. The image reproduces a local install: `npm ci` runs the
 postinstall step that applies the whatsapp-web.js compatibility patch, and
 Puppeteer's Chromium is downloaded at build time.
 
@@ -176,6 +182,8 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | GET | `/search?query=&scope=&limit=20&offset=0` | read | Search messages, media, contacts, chats |
 | GET | `/media/info?messageId=` | read | Metadata for a received attachment |
 | POST | `/media/download` | read | Download a received attachment |
+| GET | `/media/content?messageId=<id>` | read | Stream downloaded attachment bytes with MIME type, filename, size and Range support; existing POST metadata response is unchanged |
+| GET | `/polls/votes?messageId=<id>` | read | Return current poll votes using whatsapp-web.js `Message.getPollVotes()` |
 | GET | `/media/recent?chatId=&type=&limit=20` | read | Recently received media |
 | GET | `/media/stats` | read | Media storage statistics |
 | POST | `/media/clean` | admin | Prune stored media |
@@ -195,6 +203,25 @@ may use only `read` routes, a `send` key may use `read` and `send` routes,
 and an `admin` key (including the default `WA_API_KEY` / stored token)
 may use everything. A key with too little scope gets `403
 FORBIDDEN_SCOPE`.
+
+Setup integrations can use `POST /webhooks/setup` with a UUID `operationId` and `expectedUpdatedAt`:
+`null` creates the URL only if it is still absent; an ISO timestamp updates
+only the existing matching URL at that exact version. The response includes
+`created`, the current endpoint and, for updates, the previous configuration
+with its secret masked. Existing routing, privacy, and profile settings are
+preserved unless supplied; requested events are added to the existing
+subscriptions. Repeating the same operation ID and request returns the same
+applied endpoint version, including when the first response was lost. After
+the caller has durably saved its local profile, it must call
+`POST /webhooks/setup/commit` with `{operationId, endpointId}`. If local saving
+fails, it may call `POST /webhooks/setup/rollback` with the same fields;
+rollback is version-checked and refuses to overwrite a concurrent admin edit.
+Commit and rollback acknowledgements are idempotent. These admin-only
+endpoints support safe recovery without reading a signing secret.
+`PATCH /webhooks/:id` and `DELETE /webhooks/:id` accept an optional standard
+`If-Match` header containing the endpoint's quoted `updatedAt`; a stale version
+returns `409 WEBHOOK_CONFLICT` and leaves the endpoint unchanged. Legacy
+`POST /webhooks` behavior is unchanged.
 
 **Sessions (Phase 5).** Every route also accepts an optional
 `X-WA-Session: <name>` header naming the session to address. Omit it and
@@ -576,6 +603,8 @@ A logout is not a `session.disconnected` — it keeps its existing
 `logged_out` event. `GET /status` keeps its shape and gains
 `lastDisconnectAt` and `lastQrAt` (epoch milliseconds, `null` when never)
 plus `queueEnabled` (whether queue mode is on).
+The QR value is intentionally excluded from `/status`; linking credentials
+are available only from the admin-scoped `GET /login` SSE stream.
 
 **Anti-ban operating rules.** The queue is pacing, not permission —
 WhatsApp still bans accounts that behave like spam. Operate the number
@@ -611,7 +640,7 @@ route is in the API reference table above.
 
 | Scope | May do |
 | --- | --- |
-| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/recent`, `/media/stats`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download`, `GET /groups`, `/groups/:id`, `/groups/:id/participants` (Phase 6), `GET /profile` (Phase 7) |
+| `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/content`, `/media/recent`, `/media/stats`, `/polls/votes`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download`, `GET /groups`, `/groups/:id`, `/groups/:id/participants` (Phase 6), `GET /profile` (Phase 7) |
 | `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/send-audio`, `/send-voice-note` (Phase 6), `/send-poll` (Phase 7), `/chat/seen`, `/chat/archive`, `/chat/:id/typing`, `/chat/:id/recording` (Phase 7), `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed`, `POST /groups/:id/add`, `/remove`, `/promote`, `/demote` (Phase 6), `POST /profile` (Phase 7) |
 | `admin` | Everything, plus key management (`/keys/*`), `/logout`, `/reconnect`, `/suspend`, `/resume`, `/webhooks/*`, `POST /media/clean`, `GET /login` (SSE QR stream) |
 
@@ -730,16 +759,14 @@ auth or token file — each daemon only ever opens its own paths:
 | Daemon file / token / keys | `.data/daemon.json`, `.data/api-keys.json` | `.data/<name>/daemon.json`, `.data/<name>/api-keys.json` |
 | Messages / delivery / media / queue / webhooks | `.data/messages.jsonl`, … | `.data/<name>/messages.jsonl`, … |
 
-**One daemon per number.** Each session runs its own daemon on its own
-port — give each one a fixed port, or let it pick a random one and read
-it back from `.data/<name>/daemon.json` (the assigned port is recorded
-there, with `startedAt` and the session name):
+**Separate ports for simultaneous sessions.** The default `session` remains
+fixed to port `47310`. A named session can run at the same time on its own
+free high port. Keep `47311` reserved for the CRM; ports `3000` and `3001` are
+not allowed. For example:
 
 ```bash
-# Sales number: its own daemon, port 3001
-wa daemon --session sales --host 0.0.0.0 --port 3001
-# Support number: its own daemon, port 3002
-wa daemon --session support --host 0.0.0.0 --port 3002
+# Keep the default number on 47310 and run a second number on 47312
+wa daemon --session sales --host 127.0.0.1 --port 47312
 
 # Every command accepts --session (or WA_SESSION)
 wa login --session sales        # QR for the sales number
@@ -784,14 +811,17 @@ also reports the session in its `session` field. The `wa` CLI sends
 the header automatically, so `wa --session sales …` just works.
 
 ```bash
-# Sales daemon on 3001, sales key
-curl http://host:3001/status -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: sales"
-curl -X POST http://host:3001/send -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: sales" \
+# Sales session active on its own port 47312, sales key
+curl http://host:47312/status -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: sales"
+curl -X POST http://host:47312/send -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: sales" \
   -H "content-type: application/json" \
   -d '{"to": "15551234567@c.us", "message": "Hello"}'
 # Wrong session for this daemon -> 404 SESSION_NOT_FOUND
-curl http://host:3001/status -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: support"
+curl http://host:47310/status -H "x-wa-token: $SALES_KEY" -H "X-WA-Session: support"
 ```
+
+To restart the named daemon from the CLI, use `wa restart --session sales`.
+The CLI reuses the daemon's recorded host and port, so it restarts on `47312`.
 
 **Session-scoped keys (Phase 4 records, extended).** A key record may
 carry an optional `session`: `wa keys create --name crm-sales --scope
@@ -845,13 +875,22 @@ acknowledgement instead of sending immediately. Delivery tracking
 
 **Groups.** `GET /groups?limit=` (default 50, clamped 1–200) lists
 only group chats, each `{id, name, participantsCount, timestamp,
-lastMessage}` — the same `lastMessage` shape as `GET /chats`.
+lastMessage}` — the same `lastMessage` shape as `GET /chats`. A successful
+empty result is HTTP 200 with `count: 0`; a daemon that is not ready or has
+no client returns its normal `409 NOT_READY` / `409 NO_CLIENT` error. A
+failed chat lookup returns `503 GROUPS_UNAVAILABLE`, and a malformed
+WhatsApp response returns `502 INVALID_GROUPS_RESPONSE`; these failures are
+never reported as an empty group list.
 `GET /groups/:id` returns the detail (the list shape plus
 `description`, `owner`, `createdAt` (unix seconds), `isGroup: true`).
 `GET /groups/:id/participants` returns `{groupId, count,
 participants: [{id, name, number, isAdmin}]}`; `name` comes from the
 contact cache and falls back to the number when the participant is not
-a known contact. `POST /groups/:id/add|remove|promote|demote` take
+a known contact. If WhatsApp has not hydrated the participant list, this
+endpoint returns `503 GROUP_PARTICIPANTS_UNAVAILABLE`; it does not claim the
+group is empty. An exception while looking up a group returns
+`503 GROUPS_UNAVAILABLE`; only a successful null lookup returns
+`404 NOT_FOUND`. `POST /groups/:id/add|remove|promote|demote` take
 `{numbers: [...]}` (international numbers, no `+`, or `@c.us` JIDs)
 and return `{groupId, action, results}` where `results` is the
 whatsapp-web.js per-participant outcome keyed by JID (for `add`:
@@ -993,10 +1032,17 @@ object) — no `409 NOT_SUPPORTED` path is needed for the pinned
 library. Question max 255 chars, each option max 100 chars,
 `allowMultiple` defaults to `false`. Answers the usual send shape plus
 `question`, `options` and `allowMultiple`, and delivery tracking
-(Phase 2) applies. Poll votes are not surfaced by the daemon in this
-phase — whatsapp-web.js fires them as a `vote_update` event, which the
-daemon does not listen for, so a vote produces no SSE/webhook event and
-no stored message. Validation failures are `400
+(Phase 2) applies. `GET /polls/votes?messageId=<id>` returns current votes
+through whatsapp-web.js `Message.getPollVotes()`. The `/receive` SSE stream
+also emits `poll_vote` when whatsapp-web.js raises `vote_update`; this is a
+live event and is not replayed after disconnect, so query current results
+after reconnect. Subscribed webhook endpoints also receive this event through
+the signed, durable webhook queue. Webhook privacy settings can redact the
+voter identity (`includeSenderName: false`) or selected option labels and
+IDs (`includeContent: false`). Each event contains the exact poll message ID,
+voter, selected options, and vote timestamp. Events observed while connected
+can be retained by the CRM; a vote missed during disconnect may remain
+unavailable if the local vote snapshot is empty. Validation failures are `400
 BAD_REQUEST`; a daemon that is not `ready` is `409 NOT_READY`.
 
 **Profile.** `GET /profile` returns `{number, name, about}` for the

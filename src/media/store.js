@@ -440,7 +440,8 @@ function saveIncomingMedia(messageId, media, options = {}) {
  */
 function extractMediaInfo(msg) {
   if (!msg) return null;
-  const id = (msg.id && (msg.id._serialized || msg.id)) || null;
+  const id = typeof msg.id === "string" ? msg.id : msg.id?._serialized || msg.id?.$1 || null;
+  const raw = msg._data || {};
   const isFromMe = Boolean(msg.fromMe || (msg.id && msg.id.fromMe));
   const chatId = (msg.id && msg.id.remote) || (isFromMe ? msg.to : msg.from) || msg.from || null;
 
@@ -456,9 +457,9 @@ function extractMediaInfo(msg) {
     timestamp: msg.timestamp || Math.floor(Date.now() / 1000),
     hasMedia: Boolean(msg.hasMedia),
     type: msg.type || (msg.hasMedia ? "media" : "chat"),
-    mimetype: msg.mimetype || (cached && cached.mimetype) || null,
-    filename: msg.filename || (cached && cached.filename) || null,
-    filesize: msg.size || msg.filesize || (cached && cached.size) || null,
+    mimetype: msg.mimetype || raw.mimetype || (cached && cached.mimetype) || null,
+    filename: msg.filename || raw.filename || (cached && cached.filename) || null,
+    filesize: msg.size ?? msg.filesize ?? raw.size ?? (cached && cached.size) ?? null,
     sha256: (cached && cached.sha256) || null,
     caption: msg.hasMedia ? msg.body || "" : "",
     downloaded: Boolean(cached),

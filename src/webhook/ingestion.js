@@ -50,6 +50,7 @@ function applyPrivacyFilter(payload, privacySettings = {}) {
   if (!privacy.includeContent) {
     if ("body" in data) data.body = null;
     if ("caption" in data) data.caption = null;
+    if ("selectedOptions" in data) { data.selectedOptions = []; data.contentRedacted = true; }
     if (data.quotedMsg && typeof data.quotedMsg === "object") {
       if ("body" in data.quotedMsg) data.quotedMsg.body = null;
       if ("caption" in data.quotedMsg) data.quotedMsg.caption = null;
@@ -59,6 +60,7 @@ function applyPrivacyFilter(payload, privacySettings = {}) {
   // 2. includeSenderName: false -> Redact senderName
   if (!privacy.includeSenderName) {
     if ("senderName" in data) data.senderName = null;
+    if ("voter" in data) { data.voter = null; data.voterRedacted = true; }
     if (data.quotedMsg && typeof data.quotedMsg === "object") {
       if ("senderName" in data.quotedMsg) data.quotedMsg.senderName = null;
     }
@@ -378,6 +380,12 @@ function isEventEligible(eventType, payload, accountInfo, options = {}) {
     const data = payload?.data;
     if (!data) return false;
     return isIncomingMessageEligible(data, accountInfo);
+  }
+  if (eventType === "poll_vote") {
+    const data = payload?.data;
+    if (!data || typeof data.pollMessageId !== "string" || !data.pollMessageId || !Array.isArray(data.selectedOptions)) return false;
+    if (data.voter !== null && data.voter !== undefined && typeof data.voter !== "string") return false;
+    return data.selectedOptions.every((option) => option && typeof option === "object" && Number.isInteger(option.localId) && option.localId >= 0);
   }
   // 4. Default: reject unknown / unapproved event types
   return false;
@@ -713,6 +721,29 @@ class WebhookBridge {
         timestamp: Math.floor(timestampMs / 1000),
       });
       this.dispatchToSubscribers(type, payload);
+      return;
+    }
+
+    // Poll vote updates originate from whatsapp-web.js and are live-only at
+    // the daemon boundary. Forward them through the durable, signed webhook
+    // queue as well as SSE so subscribed CRM integrations can retain updates.
+    if (type === "poll_vote") {
+      const pollMessageId = typeof rawEvent.pollMessageId === "string" ? rawEvent.pollMessageId : "";
+      const selectedOptions = Array.isArray(rawEvent.selectedOptions) ? rawEvent.selectedOptions : null;
+      if (!pollMessageId || !selectedOptions || !selectedOptions.every((option) => option && typeof option === "object" && Number.isInteger(option.localId) && option.localId >= 0)) return;
+      const voter = typeof rawEvent.voter === "string" && rawEvent.voter ? rawEvent.voter : null;
+      const voteTimestamp = typeof rawEvent.timestamp === "number" ? rawEvent.timestamp : null;
+      const duplicateKey = `poll_vote:${pollMessageId}:${voter ?? "unknown"}:${voteTimestamp ?? "unknown-time"}:${JSON.stringify(selectedOptions)}`;
+      if (this.isDuplicate(duplicateKey)) return;
+      this.markSeen(duplicateKey);
+      const payload = createEventPayload({
+        event: "poll_vote",
+        data: { pollMessageId, voter, selectedOptions, timestamp: voteTimestamp },
+        account: resolveAccountInfo(this, {}),
+        eventId: `evt_${Buffer.from(duplicateKey).toString("base64url")}`,
+        timestamp: Math.floor((voteTimestamp ?? Date.now()) / (voteTimestamp && voteTimestamp > 100_000_000_000 ? 1000 : 1)),
+      });
+      this.dispatchToSubscribers("poll_vote", payload);
       return;
     }
 

@@ -472,9 +472,9 @@ test("MCP tools for react/edit/delete/seen and quoted send pass parameters throu
     },
     markMessageSeen: async (messageId) => {
       calls.seen.push({ messageId });
-      throw new Error(
-        "Mark message seen failed: Marking a single message seen is not supported by whatsapp-web.js 1.34.7"
-      );
+      throw Object.assign(new Error(
+        "Marking a single message seen is not supported by whatsapp-web.js 1.34.7"
+      ), { code: "NOT_SUPPORTED", status: 409 });
     },
   };
 
@@ -509,6 +509,7 @@ test("MCP tools for react/edit/delete/seen and quoted send pass parameters throu
   // Per-message seen tool surfaces the documented NOT_SUPPORTED failure
   const seenRes = await tools["whatsapp_mark_message_seen"].handler({ messageId: QUOTED_ID });
   assert.equal(seenRes.isError, true);
+  assert.equal(JSON.parse(seenRes.content[0].text).error.code, "NOT_SUPPORTED");
   assert.match(JSON.parse(seenRes.content[0].text).error.message, /not supported by whatsapp-web\.js 1\.34\.7/);
 
   // Error path surfaces as isError

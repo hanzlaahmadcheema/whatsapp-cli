@@ -38,6 +38,8 @@ const ROUTES = Object.freeze({
   PROFILE: "/profile",
   MEDIA_INFO: "/media/info",
   MEDIA_DOWNLOAD: "/media/download",
+  MEDIA_CONTENT: "/media/content",
+  POLL_VOTES: "/polls/votes",
   RECENT_MEDIA: "/media/recent",
   MEDIA_STATS: "/media/stats",
   MEDIA_CLEAN: "/media/clean",
