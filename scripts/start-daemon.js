@@ -5,7 +5,9 @@ const path = require("path");
 const fs = require("fs");
 
 const daemonIndex = path.join(__dirname, "..", "src", "daemon", "index.js");
-const logFile = fs.openSync(path.join(__dirname, "..", ".data", "daemon.log"), "a");
+const dataDir = path.join(__dirname, "..", ".data");
+fs.mkdirSync(dataDir, { recursive: true });
+const logFile = fs.openSync(path.join(dataDir, "daemon.log"), "a");
 const child = spawn(process.execPath, [daemonIndex, "--foreground"], {
   detached: true,
   stdio: ["ignore", logFile, logFile],
