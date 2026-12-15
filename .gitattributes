@@ -1,0 +1,12 @@
+# Keep line endings correct on every OS (Git for Windows defaults to
+# core.autocrlf=true, which otherwise rewrites shell scripts to CRLF).
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.service text eol=lf
+
+
+
+
+
+
