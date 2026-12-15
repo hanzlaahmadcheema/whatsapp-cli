@@ -4,9 +4,3 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 *.service text eol=lf
-
-
-
-
-
-
