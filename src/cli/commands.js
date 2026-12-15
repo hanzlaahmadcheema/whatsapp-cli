@@ -913,6 +913,17 @@ async function cmdAutostart(argv) {
   const { paths } = require("../config/paths");
 
   const action = ((argv && argv.positional && argv.positional[0]) || "status").toLowerCase();
+
+  if (process.platform === "win32") {
+    // systemd does not exist on Windows; never write unit files there.
+    console.log(`${EMOJI.warn} WhatsApp autostart is not set up automatically on Windows.`);
+    console.log("  To start the daemon at logon, put this file in your Startup");
+    console.log("  folder (Win+R, shell:startup) or run it from Task Scheduler");
+    console.log("  at logon. It keeps the daemon on port 47310:");
+    console.log(`    ${path.join(paths.root, "scripts", "start-daemon.bat")}`);
+    return;
+  }
+
   const systemdUserDir = path.join(os.homedir(), ".config", "systemd", "user");
   const trayServiceDest = path.join(systemdUserDir, "whatsapp-tray.service");
   const daemonServiceDest = path.join(systemdUserDir, "whatsapp-daemon.service");
