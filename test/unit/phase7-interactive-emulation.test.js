@@ -1001,9 +1001,14 @@ test("phase7 poll vote updates normalize object voters and preserve exact serial
     parentMessage: { id: { _serialized: "poll-123" } }, voter: "778899@lid",
     selectedOptions: [{ name: "Sushi", localId: 1 }], interractedAtTs: 4568,
   });
+  mock.emit("vote_update", {
+    parentMsgKey: { $1: "poll-parent-key-only" }, voter: "778899@lid",
+    selectedOptions: [{ name: "Tea", localId: 0 }], interractedAtTs: 4569,
+  });
   assert.deepEqual(events, [
     { event: "poll_vote", pollMessageId: "poll-123", voter: CONTACT_JID, selectedOptions: [{ name: "Sushi", localId: 1 }], timestamp: 4567 },
     { event: "poll_vote", pollMessageId: "poll-123", voter: "778899@lid", selectedOptions: [{ name: "Sushi", localId: 1 }], timestamp: 4568 },
+    { event: "poll_vote", pollMessageId: "poll-parent-key-only", voter: "778899@lid", selectedOptions: [{ name: "Tea", localId: 0 }], timestamp: 4569 },
   ]);
 });
 

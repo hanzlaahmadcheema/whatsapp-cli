@@ -37,6 +37,16 @@ test("client preserves modern serialized message keys for native media and poll 
   raw.emit("vote_update", { parentMessage: { id: { $1: exactId } }, parentMsgKey: { $1: exactId } });
   assert.equal(update.parentMessage.id._serialized, exactId);
   assert.equal(update.parentMsgKey._serialized, exactId);
+
+  const parentKeyOnlyId = "true_778899@lid_POLL_ONLY_KEY";
+  raw.emit("vote_update", {
+    parentMsgKey: { $1: parentKeyOnlyId },
+    voter: "778899@lid",
+    selectedOptions: [],
+  });
+  assert.equal(update.parentMessage, undefined, "the wrapper must not require parentMessage when parentMsgKey is present");
+  assert.equal(update.parentMsgKey._serialized, parentKeyOnlyId);
+  assert.equal(update.voter, "778899@lid", "the original LID voter is forwarded unchanged");
 });
 
 function makeMockClient() {
