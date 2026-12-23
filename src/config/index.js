@@ -20,7 +20,7 @@ const DEFAULTS = Object.freeze({
 const PINNED_WHATSWEBJS_VERSION = "1.34.7";
 
 const WEB_VERSION_PIN = Object.freeze({
-  version: "2.3000.1037753511-alpha",
+  version: "2.3000.1052208262",
   source: "https://github.com/wppconnect-team/wa-version/raw/main/html/:version.html",
   versionsApi: "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json",
 });
