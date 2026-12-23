@@ -1304,6 +1304,12 @@ class WhatsAppService extends EventEmitter {
           this._deliveryStore.recordSent({ messageId, to });
         } catch (_) {}
       }
+      // Keep the WhatsApp Web conversation active so vote updates can be
+      // observed by the linked-device session. This is best-effort: opening
+      // the chat must never turn a successfully sent poll into a failure.
+      try {
+        await this.openChatWindow(to);
+      } catch (_) {}
       return ok({
         to,
         messageId,
@@ -1314,6 +1320,26 @@ class WhatsAppService extends EventEmitter {
       });
     } catch (err) {
       return fail("SEND_POLL_FAILED", String(err && err.message ? err.message : err));
+    }
+  }
+
+  async openChatWindow(chatId) {
+    if (typeof chatId !== "string" || !chatId.trim()) {
+      return fail("BAD_REQUEST", "A chat ID is required.");
+    }
+    if (this.state !== STATE.READY || !this.client) {
+      return fail("NOT_READY", "WhatsApp is not ready.");
+    }
+    const client = this.client;
+    if (typeof client.interface?.openChatWindow !== "function") {
+      return fail("NOT_SUPPORTED", "This WhatsApp client cannot open a chat window.");
+    }
+    try {
+      const opened = await this.withClient("openChatWindow", () => client.interface.openChatWindow(chatId), 10000);
+      if (opened === null) return fail("OPEN_CHAT_FAILED", "WhatsApp could not open that chat.");
+      return ok({ opened: true });
+    } catch (_) {
+      return fail("OPEN_CHAT_FAILED", "WhatsApp could not open that chat.");
     }
   }
 

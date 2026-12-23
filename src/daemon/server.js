@@ -249,6 +249,10 @@ class DaemonServer {
     if (pathname === ROUTES.STATUS && method === "GET") {
       return this.json(res, 200, ok(this.statusPayload()));
     }
+    const chatOpenRoute = this.matchChatOpenRoute(pathname);
+    if (chatOpenRoute && method === "POST") {
+      return this.handleChatOpen(res, chatOpenRoute.id);
+    }
     if (pathname === ROUTES.LOGIN && method === "GET") {
       return this.sse(res, "/login");
     }
@@ -464,6 +468,22 @@ class DaemonServer {
     } catch {
       return null;
     }
+  }
+
+  // Matches the admin-only POST /chats/:id/open route.
+  matchChatOpenRoute(pathname) {
+    const parts = pathname.split("/").filter(Boolean);
+    if (parts[0] !== "chats" || parts.length !== 3 || parts[2] !== "open") return null;
+    try {
+      return { id: decodeURIComponent(parts[1]) };
+    } catch {
+      return null;
+    }
+  }
+
+  async handleChatOpen(res, chatId) {
+    const result = await this.service.openChatWindow(chatId);
+    return this.json(res, this.resultStatus(result), result);
   }
 
   // Matches /messages/:id and /messages/:id/:action (react|edit|seen).

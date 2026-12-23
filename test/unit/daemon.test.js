@@ -122,6 +122,31 @@ test("daemon serves status, send, chats, contacts, history over HTTP", async (t)
   assert.equal(history.messages[0].body, "hello");
 });
 
+test("admin POST /chats/:id/open opens the exact requested JID", async (t) => {
+  const { setClientFactory } = require("../../src/whatsapp/client");
+  const opened = [];
+  const mock = makeMockClient();
+  mock.interface = { openChatWindow: async (chatId) => { opened.push(chatId); } };
+  setClientFactory(() => mock);
+  const service = new WhatsAppService({ persistentMessages: false });
+  await service.start();
+  service.state = STATE.READY;
+  const server = new DaemonServer({ service });
+  const port = await server.start();
+  t.after(async () => {
+    server.stop();
+    service.stop();
+  });
+
+  const response = await fetch(`http://127.0.0.1:${port}/chats/${encodeURIComponent("778899@lid")}/open`, {
+    method: "POST",
+    headers: { [TOKEN_HEADER]: server.token },
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).opened, true);
+  assert.deepEqual(opened, ["778899@lid"]);
+});
+
 test("daemon rejects requests with a bad token", async (t) => {
   const { setClientFactory } = require("../../src/whatsapp/client");
   setClientFactory(() => makeMockClient());

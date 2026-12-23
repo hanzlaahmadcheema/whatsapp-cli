@@ -253,6 +253,7 @@ test("scope map: read routes, send routes, admin routes, unknown is null", () =>
     ["POST", "/suspend"],
     ["POST", "/resume"],
     ["POST", "/media/clean"],
+    ["POST", "/chats/778899%40lid/open"],
     ["GET", "/webhooks"],
     ["POST", "/webhooks"],
     ["GET", "/webhooks/abc"],
