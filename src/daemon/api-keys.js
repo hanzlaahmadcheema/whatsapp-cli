@@ -293,6 +293,9 @@ function requiredScope(method, pathname) {
     ) {
       return "send"; // POST /chat/:id/typing, POST /chat/:id/recording
     }
+    if (parts[0] === "chats" && parts.length === 3 && parts[2] === "open") {
+      return "admin"; // POST /chats/:id/open
+    }
     if (
       parts[0] === "groups" &&
       parts.length === 3 &&

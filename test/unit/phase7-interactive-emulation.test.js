@@ -630,6 +630,8 @@ test("phase7 service: normalizeStoredMessage keeps interactiveReply, null otherw
 
 test("phase7 poll: sendPoll sends a native Poll with the question, options and allowMultiple", async (t) => {
   const { service, mock } = await startTestService(t);
+  const opened = [];
+  mock.interface = { openChatWindow: async (chatId) => { opened.push({ chatId, sendCount: mock.sent.length }); } };
   const result = await service.sendPoll({
     to: CONTACT_JID,
     question: "Lunch?",
@@ -648,6 +650,7 @@ test("phase7 poll: sendPoll sends a native Poll with the question, options and a
     { name: "Sushi", localId: 1 },
   ]);
   assert.equal(poll.options.allowMultipleAnswers, true);
+  assert.deepEqual(opened, [{ chatId: CONTACT_JID, sendCount: 1 }]);
   // Delivery tracking applies to the poll send.
   assert.equal(service.getDeliveryStatus(result.messageId).status, "sent");
 
@@ -656,6 +659,24 @@ test("phase7 poll: sendPoll sends a native Poll with the question, options and a
   assert.equal(single.ok, true);
   assert.equal(single.allowMultiple, false);
   assert.equal(mock.sent[1].content.options.allowMultipleAnswers, false);
+});
+
+test("phase7 poll: open-chat errors do not fail an accepted poll send", async (t) => {
+  const { service, mock } = await startTestService(t);
+  mock.interface = { openChatWindow: async () => { throw new Error("open failed"); } };
+  const result = await service.sendPoll({ to: CONTACT_JID, question: "Question?", options: ["A", "B"] });
+  assert.equal(mock.sent.length, 1);
+  assert.equal(result.ok, true);
+  assert.match(result.messageId, /^true_/);
+});
+
+test("phase7 non-poll sends do not open a chat window", async (t) => {
+  const { service, mock } = await startTestService(t);
+  let openCalls = 0;
+  mock.interface = { openChatWindow: async () => { openCalls += 1; } };
+  const result = await service.send({ to: CONTACT_JID, body: "ordinary message" });
+  assert.equal(result.ok, true);
+  assert.equal(openCalls, 0);
 });
 
 test("phase7 poll: sendPoll validates question and options", async (t) => {

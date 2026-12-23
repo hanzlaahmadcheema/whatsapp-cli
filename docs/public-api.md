@@ -146,6 +146,7 @@ Rate-limit breaches return `429` with code `RATE_LIMITED` and a
 | --- | --- | --- | --- |
 | GET | `/health` | read | Liveness probe (`{ ok, state }`) |
 | GET | `/status` | read | Daemon state, linked account, versions |
+| POST | `/chats/:id/open` | admin | Open the exact chat JID in the linked WhatsApp Web session (best-effort; no message is sent) |
 | GET | `/login` | admin | SSE stream of QR / login events |
 | POST | `/send` | send | Send a text message (optional `quotedMessageId` for a quote-reply; optional `options` for emulated buttons/lists, Phase 7) |
 | POST | `/send-poll` | send | Send a native poll (`{to, question, options: [2–12], allowMultiple?}`) (Phase 7) |
@@ -642,7 +643,7 @@ route is in the API reference table above.
 | --- | --- |
 | `read` | `GET /health`, `/status`, `/chats`, `/contacts`, `/history`, `/messages` (list, one, status), `/media/info`, `/media/content`, `/media/recent`, `/media/stats`, `/polls/votes`, `/search`, `/queue` (list, one), `GET /receive` (SSE), `POST /media/download`, `GET /groups`, `/groups/:id`, `/groups/:id/participants` (Phase 6), `GET /profile` (Phase 7) |
 | `send` | Everything `read` can do, plus `POST /send`, `/send-media`, `/send-audio`, `/send-voice-note` (Phase 6), `/send-poll` (Phase 7), `/chat/seen`, `/chat/archive`, `/chat/:id/typing`, `/chat/:id/recording` (Phase 7), `/messages/:id/react` (POST/DELETE), `/messages/:id/edit`, `/messages/:id/seen`, `DELETE /messages/:id`, `POST /queue/:id/cancel`, `/queue/retry-failed`, `POST /groups/:id/add`, `/remove`, `/promote`, `/demote` (Phase 6), `POST /profile` (Phase 7) |
-| `admin` | Everything, plus key management (`/keys/*`), `/logout`, `/reconnect`, `/suspend`, `/resume`, `/webhooks/*`, `POST /media/clean`, `GET /login` (SSE QR stream) |
+| `admin` | Everything, plus key management (`/keys/*`), `POST /chats/:id/open`, `/logout`, `/reconnect`, `/suspend`, `/resume`, `/webhooks/*`, `POST /media/clean`, `GET /login` (SSE QR stream) |
 
 A key with too little scope gets `403 FORBIDDEN_SCOPE`; a missing or
 invalid key still gets `401 UNAUTHORIZED`. Note the two judgement calls:
