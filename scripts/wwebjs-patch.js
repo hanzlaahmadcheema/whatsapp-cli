@@ -1,6 +1,6 @@
 "use strict";
 
-// In-place, idempotent patch for whatsapp-web.js@1.34.7 (mirrors upstream PR #201850).
+// Idempotent compatibility patches. Version 1.34.8 handles message keys natively.
 // WhatsApp minified the message-key `_serialized` field to `$1`, so `Msg.get(undefined)`
 // runs inside the injected utils, crashing getChats()/sendMessage() with `r: r` / `t: t`.
 // Safe to run repeatedly and on fresh `npm install` (wired as `postinstall`).
@@ -131,7 +131,8 @@ const BLOCKS = [
         };
         delete message.__x_id;
         message.id = newMsgKey;`,
-    marker: "delete message.__x_id;",
+    // 1.34.8 already deletes __x_id but option spreads can still overwrite id.
+    marker: "message.id = newMsgKey;",
   },
 ];
 
@@ -164,7 +165,9 @@ function apply() {
     }
   }
 
-  for (const ins of INSERTIONS) {
+  // Do not install the legacy resolver when upstream handles $1 natively.
+  const nativeKeys = src.includes("newMsgKey._serialized || newMsgKey.$1");
+  for (const ins of nativeKeys ? [] : INSERTIONS) {
     if (src.includes(ins.text.trim()) || !src.includes(ins.after)) continue;
     src = src.split(ins.after).join(ins.after + "\n" + ins.text);
     applied.push("insert: " + ins.after.trim().slice(0, 40));
@@ -185,6 +188,9 @@ function apply() {
 // Current WhatsApp rejects uncached images/audio as application/octet-stream.
 // https://github.com/wwebjs/whatsapp-web.js/issues/201908
 function patchMediaDownloadSource(source) {
+  // 1.34.8 uses WhatsApp's blob download path and already forwards its MIME type.
+  if (source.includes("await window.WWebJS.resolveMediaBlob(msgId)") &&
+      source.includes("mimetype: resolved.mimetype,")) return source;
   const before = "                        type: msg.type,\n                        signal: new AbortController().signal,";
   const after = "                        type: msg.type,\n                        mimetype: msg.mimetype,\n                        signal: new AbortController().signal,";
   if (source.includes(after)) return source;

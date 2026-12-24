@@ -433,3 +433,11 @@ test("parseArgs recognizes media and download-media commands", () => {
   assert.equal(r3.command, "download");
   assert.equal(r3.positional[0], "false_15551234567@c.us_3EB0XYZ");
 });
+
+test("postinstall preserves the upstream blob download and its MIME metadata", () => {
+  const { patchMediaDownloadSource } = require("../../scripts/wwebjs-patch");
+  const { Message } = require("whatsapp-web.js");
+  const source = Message.prototype.downloadMedia.toString();
+  assert.equal(patchMediaDownloadSource(source), source);
+  assert.throws(() => patchMediaDownloadSource(source.replace("mimetype: resolved.mimetype,", "")), /Unsupported/);
+});
