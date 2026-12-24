@@ -266,7 +266,7 @@ test("markMessageSeen reports NOT_SUPPORTED instead of faking it", async () => {
     const res = await service.markMessageSeen({ messageId: QUOTED_ID });
     assert.equal(res.ok, false);
     assert.equal(res.error.code, "NOT_SUPPORTED");
-    assert.match(res.error.message, /1\.34\.7/);
+    assert.ok(res.error.message.includes(require("whatsapp-web.js").version));
   } finally {
     service.stop();
   }
@@ -473,7 +473,7 @@ test("MCP tools for react/edit/delete/seen and quoted send pass parameters throu
     markMessageSeen: async (messageId) => {
       calls.seen.push({ messageId });
       throw Object.assign(new Error(
-        "Marking a single message seen is not supported by whatsapp-web.js 1.34.7"
+        "Marking a single message seen is not supported by whatsapp-web.js " + require("whatsapp-web.js").version
       ), { code: "NOT_SUPPORTED", status: 409 });
     },
   };
@@ -510,7 +510,8 @@ test("MCP tools for react/edit/delete/seen and quoted send pass parameters throu
   const seenRes = await tools["whatsapp_mark_message_seen"].handler({ messageId: QUOTED_ID });
   assert.equal(seenRes.isError, true);
   assert.equal(JSON.parse(seenRes.content[0].text).error.code, "NOT_SUPPORTED");
-  assert.match(JSON.parse(seenRes.content[0].text).error.message, /not supported by whatsapp-web\.js 1\.34\.7/);
+  assert.equal(JSON.parse(seenRes.content[0].text).error.message,
+    "Marking a single message seen is not supported by whatsapp-web.js " + require("whatsapp-web.js").version);
 
   // Error path surfaces as isError
   mockClient.reactToMessage = async () => {

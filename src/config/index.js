@@ -17,7 +17,7 @@ const DEFAULTS = Object.freeze({
   sendAckTimeoutMs: 60000,
 });
 
-const PINNED_WHATSWEBJS_VERSION = "1.34.7";
+const PINNED_WHATSWEBJS_VERSION = require("../../package.json").dependencies["whatsapp-web.js"];
 
 const WEB_VERSION_PIN = Object.freeze({
   version: "2.3000.1052208262",

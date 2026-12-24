@@ -86,31 +86,21 @@ manual delay between messages) and do not script bulk/circular sends.
 
 ## whatsapp-web.js in-place patch
 
-`whatsapp-web.js@1.34.7` breaks against 2026 WhatsApp web builds: the internal
-message-key field `_serialized` was minified to `$1`, so `Msg.get(undefined)`
-throws and `getChats()`/`sendMessage()` crash with `r: r` / `t: t`.
+Version 1.34.8 handles `$1` message keys upstream, including poll parent
+lookups. It uses `resolveMediaBlob` and already forwards the MIME type.
+The postinstall script leaves that download path intact. It still applies
+per-chat error isolation, group metadata and media model compatibility
+patches where needed. Run `npm run patch` to check idempotence.
 
-A pinned fork is avoided for now; instead `scripts/wwebjs-patch.js` (run
-automatically by `postinstall`) applies the upstream PR #2018 fix idempotently
-to `node_modules/whatsapp-web.js/src/util/Injected/Utils.js`:
-
-- tolerant `getMsgKeyId()` helper (`_serialized ?? $1`),
-- rebuilds `_serialized` on serialized message keys,
-- `getChats()` processes each chat independently,
-- LID group-metadata lookups are try/caught.
-
-You can re-apply or force-unapply with:
-
-```sh
-npm run patch        # idempotent; re-applies after a fresh `npm install`
-```
-
-If you upgrade `whatsapp-web.js`, re-check whether the upstream fix landed and
-remove this postinstall script.
+The library version and WhatsApp Web build are independent. A cache filename
+alone does not establish which Web build ran. Compare the resolved version,
+HTML revision and runtime Web version during planned deployment checks.
+Verify both directions of poll voting on the dedicated chat after deployment.
+An empty vote snapshot does not prove that nobody voted.
 
 ## Upgrade branch process
 
 1. `git checkout -b upgrade/whatsapp-web`
 2. Bump `whatsapp-web.js` in `package.json`, run `npm install`.
 3. Run `npm test` and steps 2-6 above.
-4. If green merge into a main, else revert and keep the pinned `1.34.7`.
+4. Submit the verified upgrade for review before changing the deployed version.

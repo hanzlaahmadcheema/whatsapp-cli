@@ -357,7 +357,7 @@ function registerTools(server, client) {
   // whatsapp_mark_seen for the chat-level action.
   server.tool(
     "whatsapp_mark_message_seen",
-    "Mark a single WhatsApp message read by its serialized message ID. NOT SUPPORTED by whatsapp-web.js 1.34.7 — only chat-level seen exists (use whatsapp_mark_seen). This tool always reports that limitation.",
+    "Mark a single WhatsApp message read by its serialized message ID. NOT SUPPORTED by whatsapp-web.js — only chat-level seen exists (use whatsapp_mark_seen). This tool always reports that limitation.",
     {
       messageId: z
         .string()

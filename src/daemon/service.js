@@ -2,6 +2,7 @@
 
 const { EventEmitter } = require("events");
 const { Controller } = require("./controller");
+const { PINNED_WHATSWEBJS_VERSION } = require("../config");
 const { fetchAccountInfo, withTimeout } = require("../whatsapp/probe");
 const { STATE } = require("../ipc/protocol");
 const { ok, fail } = require("../ipc/protocol");
@@ -916,7 +917,7 @@ class WhatsAppService extends EventEmitter {
     if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
     return fail(
       "NOT_SUPPORTED",
-      "Marking a single message seen is not supported by whatsapp-web.js 1.34.7 (only chat-level seen exists). Use POST /chat/seen to mark the whole chat read."
+      `Marking a single message seen is not supported by whatsapp-web.js ${PINNED_WHATSWEBJS_VERSION} (only chat-level seen exists). Use POST /chat/seen to mark the whole chat read.`
     );
   }
 

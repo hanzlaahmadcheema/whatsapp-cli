@@ -76,3 +76,49 @@ test("buildClientOptions uses local cache and pinned auth dir", () => {
   assert.ok(opts.authStrategy, "authStrategy present");
   assert.ok(opts.puppeteer);
 });
+
+test("installed WhatsApp client matches the exact package and config pin", () => {
+  const { resolveClientVersion } = require("../../src/config");
+  const version = require("../../package.json").dependencies["whatsapp-web.js"];
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(resolveClientVersion(), { pinned: version, installed: version, match: true });
+});
+
+test("upstream poll hook resolves a $1-only parent and emits the exact LID poll", async () => {
+  const { Client } = require("whatsapp-web.js");
+  const vm = require("node:vm");
+  const id = "true_123@lid_ABCD";
+  const parent = { id: { $1: id }, type: "poll_creation", pollOptions: [{ localId: 0, name: "A" }] };
+  const events = new EventEmitter();
+  const modules = {
+    WAWebCollections: { Msg: { on() {}, get: key => key === id ? parent : undefined }, Chat: events },
+    WAWebSocketModel: { Socket: events },
+    WAWebConnModel: { Conn: events },
+    WAWebSyncGatingUtils: {},
+  };
+  // Run the installed library's injected callbacks locally, without a browser or login.
+  let hook;
+  const page = {
+    require: name => modules[name],
+    WWebJS: { injectToFunction(target, callback) {
+      if (target.module === "WAWebAddonPollVoteTableMode") hook = callback;
+    } },
+  };
+  const client = new Client();
+  client.pupPage = {
+    evaluate: (fn, arg) => vm.runInNewContext(`(${fn})(arg)`, { window: page, arg }),
+    exposeFunction: (name, fn) => { page[name] = fn; },
+  };
+  const wrapper = new WhatsAppClient();
+  wrapper.attachEvents(client);
+  let vote;
+  wrapper.once("vote_update", value => { vote = value; });
+  await client.attachEventListeners();
+  await hook({}, () => {}, [{
+    pollUpdateParentKey: { $1: id }, from: "456@lid", selectedOptionLocalIds: [0],
+  }]);
+  assert.equal(vote.parentMessage.id._serialized, id);
+  assert.equal(vote.parentMsgKey._serialized, id);
+  assert.equal(vote.voter, "456@lid");
+  assert.equal(vote.selectedOptions[0].name, "A");
+});
