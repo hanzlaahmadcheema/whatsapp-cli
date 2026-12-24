@@ -139,7 +139,7 @@ async function main(argv = process.argv.slice(2)) {
     console.log("✓ WhatsApp daemon ready.");
   });
   service.on("state", (s) => {
-    if (args.foreground) console.log(`[daemon] state -> ${s}`);
+    console.log(`[daemon] state -> ${s}`);
   });
 
   await server.start();
