@@ -37,8 +37,10 @@ class Controller extends EventEmitter {
 
   _wireClient(client) {
     client.on("qr", (qr) => {
-      this.state = STATE.LINKING;
-      this.emit("state", STATE.LINKING);
+      if (this.state !== STATE.LINKING) {
+        this.state = STATE.LINKING;
+        this.emit("state", STATE.LINKING);
+      }
       this.emit("qr", qr);
     });
     client.on("state", (s) => {
@@ -89,12 +91,16 @@ class Controller extends EventEmitter {
     if (this.state === STATE.LINKING || (this.client && this.client.state === STATE.LINKING)) {
       return false;
     }
+    const probing = this.client.client;
     this._probePromise = (async () => {
       try {
         const usable = await isClientUsable(this.client.client, {
           attempts: this.opts.probeAttempts || 6,
           delayMs: this.opts.probeDelayMs !== undefined ? this.opts.probeDelayMs : 1500,
         });
+        // A QR can arrive while getChats is pending. Never cover it with
+        // an obsolete ready (or a failed probe's reconnect).
+        if (this.client.client !== probing || this.state === STATE.LINKING) return false;
         this.emit("probe_done", { usable });
         if (usable) {
           this.state = STATE.READY;
@@ -143,6 +149,7 @@ class Controller extends EventEmitter {
     try {
       await this.initializeClient();
       const usable = await this.handleReadinessProbe();
+      if (this.state === STATE.LINKING) return;
       if (usable) {
         this._attempts = 0;
       } else {
@@ -230,6 +237,7 @@ class Controller extends EventEmitter {
 
           // After initialization, probe operability before considering recovery successful
           const usable = await this.handleReadinessProbe();
+          if (this.state === STATE.LINKING) return true;
           if (usable) {
             this._attempts = 0;
             this.emit("recovery_success", { attempt });

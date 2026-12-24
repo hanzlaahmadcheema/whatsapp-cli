@@ -1227,17 +1227,20 @@ class DaemonServer {
   sse(res, eventName) {
     res.writeHead(200, {
       "content-type": "text/event-stream",
-      "cache-control": "no-cache",
+      "cache-control": "no-store, no-transform",
+      "x-accel-buffering": "no",
       connection: "keep-alive",
     });
     res.write(`event: connected\ndata: ${JSON.stringify({ type: eventName, at: Date.now() })}\n\n`);
 
-    if (eventName === "/login") {
+    const login = eventName === "/login";
+    let heartbeat;
+    if (login) {
       const currentState = this.service.state;
       res.write(`event: state\ndata: ${JSON.stringify({ event: "state", state: currentState })}\n\n`);
-      const currentQr = this.service.latestQr || this.service.controller?.client?.latestQr;
+      const currentQr = this.service.currentQrEvent();
       if (currentQr) {
-        res.write(`event: qr\ndata: ${JSON.stringify({ event: "qr", qr: currentQr })}\n\n`);
+        res.write(`event: qr\ndata: ${JSON.stringify(currentQr)}\n\n`);
       } else if (
         currentState === STATE.LOGGED_OUT ||
         currentState === STATE.ERROR ||
@@ -1247,13 +1250,25 @@ class DaemonServer {
           this.service.recoverFromFrameFailure?.("login_requested").catch(() => {});
         }
       }
+      heartbeat = setInterval(() => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(": login keepalive\n\n");
+        void this.service.refreshStaleQr();
+      }, 5000);
+      if (!currentQr) void this.service.refreshStaleQr();
     }
 
     const unsub = this.service.subscribe((event) => {
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed) return;
+      if (!login && (event.event === "qr" || event.event === "qr_refreshing")) return;
+      if (login && !["state", "qr", "qr_refreshing", "logged_out", "auth_failure",
+        "error", "session.disconnected"].includes(event.event)) return;
       res.write(`event: ${event.event || "event"}\ndata: ${JSON.stringify(event)}\n\n`);
     });
-    res.on("close", () => unsub());
+    res.on("close", () => {
+      clearInterval(heartbeat);
+      unsub();
+    });
     return res;
   }
 

@@ -273,14 +273,14 @@ test("store daemon file roundtrip", () => {
   }
 });
 
-test("daemon immediately delivers current state and cached QR to /login SSE subscribers", async (t) => {
+test("admin /login immediately sends the current QR and every rotation exactly once", { timeout: 5000 }, async (t) => {
   const { setClientFactory } = require("../../src/whatsapp/client");
   const mock = makeMockClient();
   setClientFactory(() => mock);
 
   const service = new WhatsAppService({});
   service.state = STATE.LINKING;
-  service.latestQr = "test-qr-12345";
+  service.controller.client.emit("qr", "test-qr-12345");
 
   const server = new DaemonServer({ service });
   const port = await server.start();
@@ -330,7 +330,14 @@ test("daemon immediately delivers current state and cached QR to /login SSE subs
               } catch (_) {}
             }
           }
-          if (events.some((e) => e.event === "qr")) {
+          const codes = events.filter((e) => e.event === "qr");
+          if (codes.length === 1) {
+            service.controller.client.emit("qr", "second");
+            service.controller.client.emit("qr", "second");
+            service.controller.client.emit("qr", "third");
+            service.controller.client.emit("authenticated");
+          }
+          if (events.some((e) => e.state === "syncing")) {
             req.destroy();
             resolve();
           }
@@ -340,5 +347,8 @@ test("daemon immediately delivers current state and cached QR to /login SSE subs
   });
 
   assert.ok(events.some((e) => e.event === "state" && e.state === STATE.LINKING));
-  assert.ok(events.some((e) => e.event === "qr" && e.qr === "test-qr-12345"));
+  const codes = events.filter(e => e.event === "qr");
+  assert.deepEqual(codes.map(e => e.qr), ["test-qr-12345", "second", "third"]);
+  assert.ok(codes.every(e => e.remainingMs > 0 && e.remainingMs <= 20000 && Number.isFinite(e.expiresAt)));
+  assert.equal(service.currentQrEvent(), null);
 });

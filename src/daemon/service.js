@@ -8,6 +8,9 @@ const { ok, fail } = require("../ipc/protocol");
 const stateStore = require("../store/state");
 const { ContactCache, enrichMessageSummary, messageSummary } = require("../conversation");
 
+// Conservative display window, not a promise of server-side validity.
+const QR_WINDOW_MS = 20_000;
+
 function legacyMessageSummary(m, opts = {}) {
   return enrichMessageSummary(m, opts);
 }
@@ -52,14 +55,20 @@ class WhatsAppService extends EventEmitter {
     }
 
     this.controller.on("state", (s) => {
+      const changed = this.state !== s;
       this.state = s;
+      if (changed) this.emit("state", s);
+      if (s !== STATE.LINKING) this.latestQr = null;
       this.broadcast({ event: "state", state: s });
     });
     this.controller.on("qr", (qr) => {
+      if (!qr || qr === this.latestQr) return;
       this.latestQr = qr;
+      this.lastQrAt = Date.now();
+      this.account = null;
       this.state = STATE.LINKING;
-      this.broadcast({ event: "qr", qr });
-      this.broadcast({ event: "state", state: STATE.LINKING });
+      this.broadcast(this.currentQrEvent(this.lastQrAt));
+      this.broadcast(this._sessionHealthEvent("session.qr_required"));
     });
     this.controller.on("logged_out", () => {
       this.state = STATE.LOGGED_OUT;
@@ -76,6 +85,7 @@ class WhatsAppService extends EventEmitter {
       }
     });
     this.controller.on("ready", () => {
+      this.emit("ready");
       this.latestQr = null;
       this.lastError = null;
       this.refreshAccountInfo();
@@ -115,6 +125,8 @@ class WhatsAppService extends EventEmitter {
     // "reconnect" once the session comes back (ready after a disconnect).
     this.lastDisconnectAt = null;
     this.lastQrAt = null;
+    this.nextQrRefreshAt = 0;
+    this.qrRefreshing = false;
     this._wasDisconnected = false;
     // Phase 3 — send queue (default OFF). When enabled, send()/sendMedia()
     // enqueue instead of sending immediately and the worker drains the
@@ -153,19 +165,7 @@ class WhatsAppService extends EventEmitter {
       opts.interactiveOptions !== undefined
         ? opts.interactiveOptions
         : new PendingOptionsStore({ timeoutMs: this._interactiveConfig.timeoutMs });
-    // Forward raw client-level events the CLI cares about (QR, auth, message)
-    // over SSE. The sub-controller also emits "state" so only wire one path.
     const client = this.controller.client;
-    client.on("qr", (qr) => {
-      this.latestQr = qr;
-      this.lastQrAt = Date.now();
-      this.state = STATE.LINKING;
-      this.broadcast({ event: "qr", qr });
-      this.broadcast({ event: "state", state: STATE.LINKING });
-      // Phase 3: health event — no polling /status needed to learn a QR
-      // is waiting.
-      this.broadcast(this._sessionHealthEvent("session.qr_required"));
-    });
     client.on("ready", () => {
       this.lastError = null;
       this.refreshAccountInfo();
@@ -182,6 +182,7 @@ class WhatsAppService extends EventEmitter {
     // its own `logged_out` broadcast; a plain disconnect is a health event
     // and starts the reconnect watch (see the controller "ready" handler).
     client.on("disconnect", ({ reason, isLogout } = {}) => {
+      this.latestQr = null;
       if (isLogout) return;
       this.lastDisconnectAt = Date.now();
       this.lastError = `WhatsApp session disconnected${reason ? `: ${reason}` : ""}. Reconnecting…`;
@@ -391,7 +392,7 @@ class WhatsAppService extends EventEmitter {
   async refreshAccountInfo() {
     try {
       const info = await fetchAccountInfo(this.client);
-      if (info) {
+      if (info && this.state !== STATE.LINKING) {
         this.account = info;
         stateStore.update({ account: info, linkedAt: Date.now() });
         this.refreshContactsCache().catch(() => {});
@@ -424,6 +425,40 @@ class WhatsAppService extends EventEmitter {
 
   get client() {
     return this.controller.client.client;
+  }
+
+  currentQrEvent(now = Date.now()) {
+    if (this.state !== STATE.LINKING || !this.latestQr || !this.lastQrAt) return null;
+    const expiresAt = this.lastQrAt + QR_WINDOW_MS;
+    if (now >= expiresAt || now < this.lastQrAt) return null;
+    return { event: "qr", qr: this.latestQr, expiresAt, remainingMs: expiresAt - now };
+  }
+
+  async refreshStaleQr() {
+    // Only an active admin login stream requests rotations. Multiple open
+    // terminals/tabs share this throttle. Never reuse the old value.
+    const now = Date.now();
+    if (this.state !== STATE.LINKING || this.currentQrEvent(now) ||
+        now < this.nextQrRefreshAt || this.qrRefreshing) return;
+    const page = this.client?.pupPage;
+    if (!page || page.isClosed?.()) return;
+    this.nextQrRefreshAt = now + 10_000;
+    this.qrRefreshing = true;
+    try {
+      // Same unpaired-state check and refresh command used by the pinned
+      // whatsapp-web.js Client.inject. Only a real qr event repopulates the UI.
+      await withTimeout(page.evaluate(() => {
+        const state = window.require("WAWebSocketModel").Socket.state;
+        if (state === "UNPAIRED" || state === "UNPAIRED_IDLE") {
+          return window.require("WAWebCmd").Cmd.refreshQR();
+        }
+      }), 5000);
+    } catch {
+      // A navigation can invalidate the page. Keep waiting for a fresh event.
+      if (!this.currentQrEvent() && this.state === STATE.LINKING) this.broadcast({ event: "qr_refreshing" });
+    } finally {
+      this.qrRefreshing = false;
+    }
   }
 
   // ---- frame-liveness ----

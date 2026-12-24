@@ -115,7 +115,7 @@ npm link
 ```bash
 wa login
 ```
-Scan the terminal QR code in WhatsApp (**Settings** > **Linked Devices** > **Link a device**). The session persists locally in `.wwebjs_auth/` — you only need to scan once.
+Keep the interactive terminal open. It replaces the QR code automatically and hides expired codes. If your phone reports an expired code, wait for the next square. Scan the terminal QR code in WhatsApp (**Settings** > **Linked Devices** > **Link a device**). The session persists locally in `.wwebjs_auth/` — you only need to scan once.
 
 ### 4. Basic Usage
 ```bash

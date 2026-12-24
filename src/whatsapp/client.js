@@ -42,6 +42,7 @@ class WhatsAppClient extends EventEmitter {
   }
 
   async initialize() {
+    this.latestQr = null;
     this.setState(STATE.CONNECTING);
     const factory = _clientFactory || defaultClientFactory;
     this.client = factory(this.buildOptions());
@@ -57,30 +58,41 @@ class WhatsAppClient extends EventEmitter {
       const getMessageById = client.getMessageById.bind(client);
       client.getMessageById = async (...args) => normalizeMessageId(await getMessageById(...args));
     }
+    // Reconnect can leave a previous page finishing its callbacks.
+    const obsolete = () => this.client && this.client !== client;
     client.on("qr", (qr) => {
+      if (obsolete() || !qr || qr === this.latestQr) return;
       this.latestQr = qr;
       this.setState(STATE.LINKING);
       this.emit("qr", qr);
     });
 
     client.on("authenticated", () => {
+      if (obsolete()) return;
+      this.latestQr = null;
       this.setState(STATE.SYNCING);
       this.emit("authenticated");
     });
 
     client.on("auth_failure", (err) => {
+      if (obsolete()) return;
+      this.latestQr = null;
       this.lastError = String((err && err.message) || err);
       this.setState(STATE.LOGGED_OUT);
       this.emit("auth_failure", err);
     });
 
     client.on("ready", () => {
+      if (obsolete()) return;
+      this.latestQr = null;
       this.readyAt = Date.now();
       this.setState(STATE.READY);
       this.emit("ready");
     });
 
     client.on("disconnected", (reason) => {
+      if (obsolete()) return;
+      this.latestQr = null;
       this.handleDisconnect(reason);
     });
 

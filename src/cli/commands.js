@@ -1,6 +1,6 @@
 "use strict";
 
-const qrcode = require("qrcode-terminal");
+const { streamLogin } = require("./lib/login");
 const { ensureDaemon, request, daemonUrl } = require("./lib/transport");
 const { toJid, isGroupJid, shortJid } = require("../ipc/jid");
 const { ROUTES } = require("../ipc/protocol");
@@ -21,77 +21,8 @@ async function cmdLogin() {
     return;
   }
 
-  let initialQr = null;
-  if (res.ok && res.qr) {
-    initialQr = res.qr;
-    console.log(`\n${pc.bold(pc.yellow("Scan this QR code with WhatsApp:"))}\n`);
-    qrcode.generate(res.qr, { small: true });
-  } else {
-    process.stdout.write(pc.dim("Waiting for QR from daemon...\n"));
-  }
-
-  await streamLogin(base, token, initialQr);
-}
-
-function streamLogin(base, token, initialQr = null) {
-  return new Promise((resolve, reject) => {
-    let lastRenderedQr = initialQr;
-    let loggedOutPrinted = false;
-    const { get } = require("http");
-    const url = new URL(ROUTES.LOGIN, base);
-    const req = get(
-      url,
-      { headers: { "x-wa-token": token, "x-wa-session": process.env.WA_SESSION || "session" } },
-      (res) => {
-        if (res.statusCode !== 200) {
-          reject(new Error("login stream failed: HTTP " + res.statusCode));
-          return;
-        }
-        let buf = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          buf += chunk;
-          const parts = buf.split("\n\n");
-          buf = parts.pop();
-          for (const part of parts) {
-            handleSSE(part);
-          }
-        });
-        res.on("end", () => {
-          if (buf) handleSSE(buf);
-          resolve();
-        });
-        res.on("error", reject);
-      }
-    );
-    req.on("error", reject);
-
-    function handleSSE(block) {
-      const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
-      if (!dataLine) return;
-      try {
-        const data = JSON.parse(dataLine.slice(6));
-        if (data.event === "state" && data.state === "ready") {
-          console.log(`\n${EMOJI.ok} ${pc.green("Linked and ready.")}`);
-          resolve();
-        } else if (data.event === "qr" || (data.event === "state" && data.state === "linking")) {
-          const qr = data.qr || (data.event === "qr" ? data.qr : null);
-          if (qr && qr !== lastRenderedQr) {
-            lastRenderedQr = qr;
-            console.log(`\n${pc.bold(pc.yellow("Scan this QR code with WhatsApp:"))}\n`);
-            qrcode.generate(qr, { small: true });
-          }
-        } else if (data.event === "logged_out") {
-          if (!loggedOutPrinted) {
-            loggedOutPrinted = true;
-            console.log(`${EMOJI.fail} ${pc.red("Session logged out.")}`);
-          }
-        } else if (data.event === "auth_failure") {
-          console.log(`${EMOJI.fail} ${pc.red("Authentication failed:")} ${data.message || ""}`);
-        }
-      } catch (_) {}
-    }
-  });
+  await streamLogin(base, token);
+  console.log(`${EMOJI.ok} ${pc.green("Linked and ready.")}`);
 }
 
 async function cmdStatus() {

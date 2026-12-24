@@ -606,6 +606,14 @@ A logout is not a `session.disconnected` — it keeps its existing
 plus `queueEnabled` (whether queue mode is on).
 The QR value is intentionally excluded from `/status`; linking credentials
 are available only from the admin-scoped `GET /login` SSE stream.
+Each distinct rotation sends a `qr` event with `qr`, `expiresAt` (Unix ms)
+and `remainingMs`. Replace the previous image immediately. Hide it on expiry,
+loss of connection, or departure from linking. The 20-second display limit
+is conservative. WhatsApp controls validity. While a login stream is open,
+the daemon requests a new code from an idle unpaired page if rotations stall.
+A heartbeat comment every five seconds keeps the stream active. Never log
+the stream or persist QR values. Read-only `/receive` carries the session
+health notification without the code.
 
 **Anti-ban operating rules.** The queue is pacing, not permission —
 WhatsApp still bans accounts that behave like spam. Operate the number
