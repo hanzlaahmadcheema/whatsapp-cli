@@ -74,11 +74,7 @@ test("over two minutes of rotations, expired codes stay hidden while an idle pag
   const { service, raw } = fixture(t);
   const login = subscribe(t, service, "/login");
   let refreshes = 0;
-  let state = "UNPAIRED_IDLE";
-  raw.pupPage = { evaluate: fn => {
-    const window = { require: () => ({ Socket: { state }, Cmd: { refreshQR: () => refreshes++ } }) };
-    return Promise.resolve(require("node:vm").runInNewContext("("+fn+")()", { window }));
-  } };
+  mockPage(raw, "UNPAIRED_IDLE", () => refreshes++);
   let now = 1000000;
   t.mock.method(Date, "now", () => now);
   for (let rotation = 0; rotation < 8; rotation++) {
@@ -90,11 +86,104 @@ test("over two minutes of rotations, expired codes stay hidden while an idle pag
     await Promise.all([service.refreshStaleQr(), service.refreshStaleQr()]);
     assert.equal(refreshes, rotation + 1);
   }
-  state = "CONNECTED";
+  mockPage(raw, "CONNECTED", () => refreshes++);
   now += 20000;
   await service.refreshStaleQr();
   assert.equal(refreshes, 8);
   assert.equal(login.filter(e => e.qr).length, 8);
+});
+
+function mockPage(raw, state, refreshQR) {
+  raw.pupPage = {
+    evaluate(fn, ...args) {
+      const window = { require: () => ({ Socket: { state }, Cmd: { refreshQR } }) };
+      return require("node:vm").runInNewContext("(" + fn + ")(...args)", { window, args });
+    },
+  };
+}
+
+for (const state of ["PAIRING", "UNPAIRED", "UNPAIRED_IDLE"]) {
+  test("a stale login QR refreshes in " + state + " without replacing the page", async t => {
+    const { service, raw } = fixture(t);
+    const recover = t.mock.method(service, "recoverFromFrameFailure", async () => {});
+    const refresh = t.mock.fn();
+    mockPage(raw, state, refresh);
+    raw.emit("qr", "old");
+    service.lastQrAt -= 21_000;
+    const login = subscribe(t, service, "/login");
+    await new Promise(resolve => setImmediate(resolve));
+    await service.refreshStaleQr();
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.equal(recover.mock.callCount(), 0);
+    assert.equal(login.some(e => e.qr), false);
+    raw.emit("qr", "rotated");
+    assert.deepEqual(login.filter(e => e.qr).map(e => e.qr), ["rotated"]);
+  });
+}
+
+test("linking recovers if a pairing page never produces a new code", async t => {
+  const { service, raw } = fixture(t);
+  const recover = t.mock.method(service, "recoverFromFrameFailure", async () => {});
+  let now = 1000000;
+  t.mock.method(Date, "now", () => now);
+  raw.emit("qr", "old");
+  now += 20_000;
+  mockPage(raw, "PAIRING", () => {});
+  await service.refreshStaleQr();
+  now += 20_000;
+  subscribe(t, service, "/login");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(recover.mock.calls.map(call => call.arguments), [["login_requested"]]);
+});
+
+test("a closed page recovers once across simultaneous login streams", async t => {
+  const { service, raw } = fixture(t);
+  const recover = t.mock.method(service, "recoverFromFrameFailure", async () => {});
+  raw.emit("qr", "old");
+  service.lastQrAt -= 21_000;
+  raw.pupPage = { isClosed: () => true };
+  subscribe(t, service, "/login");
+  subscribe(t, service, "/login");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(recover.mock.callCount(), 1);
+});
+
+test("late refresh failure cannot interrupt authentication", async t => {
+  const { service, raw } = fixture(t);
+  const recover = t.mock.method(service, "recoverFromFrameFailure", async () => {});
+  raw.emit("qr", "old");
+  service.lastQrAt -= 21_000;
+  raw.pupPage = { evaluate: async () => { throw new Error("navigation"); } };
+  subscribe(t, service, "/login");
+  raw.emit("authenticated");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(service.state, "syncing");
+  assert.equal(recover.mock.callCount(), 0);
+});
+
+test("QR diagnostics distinguish drops, evaluation errors and timeout without logging payloads", async t => {
+  const { service, wrapper, raw } = fixture(t);
+  const logs = [];
+  t.mock.method(console, "info", (...args) => logs.push(args.join(" ")));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 });
+  raw.emit("qr", "private-fixture");
+  raw.emit("qr", "private-fixture");
+  raw.emit("qr", "");
+  t.mock.timers.tick(20_000);
+  raw.pupPage = { evaluate: async () => { throw new Error("private-fixture"); } };
+  assert.equal(await service.refreshStaleQr(), "recover");
+  await service.refreshStaleQr();
+  t.mock.timers.tick(10_000);
+  raw.pupPage.evaluate = () => new Promise(() => {});
+  const pending = service.refreshStaleQr();
+  t.mock.timers.tick(5000);
+  assert.equal(await pending, "recover");
+  wrapper.client = new EventEmitter();
+  raw.emit("qr", "private-fixture");
+  for (const condition of ["duplicate", "empty", "obsolete", "throttled", "page open", "evaluation threw", "evaluation timeout"]) {
+    assert.ok(logs.some(line => line.includes(condition)), condition);
+  }
+  assert.doesNotMatch(logs.join("\n"), /private-fixture/);
 });
 
 test("terminal clears old QR on rotation, expiry, authentication and disconnect", t => {

@@ -1239,23 +1239,34 @@ class DaemonServer {
       const currentState = this.service.state;
       res.write(`event: state\ndata: ${JSON.stringify({ event: "state", state: currentState })}\n\n`);
       const currentQr = this.service.currentQrEvent();
+      const recover = () => {
+        if (res.writableEnded || res.destroyed || this.service.recoverPromise ||
+            this.service.controller?._recoveringPromise || this.service.currentQrEvent()) return;
+        console.info("[daemon] qr login_requested recovery");
+        this.service.recoverFromFrameFailure?.("login_requested").catch(() => {});
+      };
+      // Rotate in place first. Never replace a page that has since authenticated
+      // or delivered a fresh QR while the evaluation was pending.
+      const refresh = async () => {
+        if (this.service.state !== STATE.LINKING) return;
+        const client = this.service.client;
+        const outcome = await this.service.refreshStaleQr();
+        if (outcome === "recover" && this.service.state === STATE.LINKING && client === this.service.client) {
+          recover();
+        }
+      };
       if (currentQr) {
         res.write(`event: qr\ndata: ${JSON.stringify(currentQr)}\n\n`);
-      } else if (
-        currentState === STATE.LOGGED_OUT ||
-        currentState === STATE.ERROR ||
-        currentState === STATE.UNLINKED
-      ) {
-        if (!this.service.recoverPromise && !this.service.controller?._recoveringPromise) {
-          this.service.recoverFromFrameFailure?.("login_requested").catch(() => {});
-        }
+      } else if (currentState === STATE.LINKING) {
+        void refresh();
+      } else if ([STATE.LOGGED_OUT, STATE.ERROR, STATE.UNLINKED].includes(currentState)) {
+        recover();
       }
       heartbeat = setInterval(() => {
         if (res.writableEnded || res.destroyed) return;
         res.write(": login keepalive\n\n");
-        void this.service.refreshStaleQr();
+        void refresh();
       }, 5000);
-      if (!currentQr) void this.service.refreshStaleQr();
     }
 
     const unsub = this.service.subscribe((event) => {
