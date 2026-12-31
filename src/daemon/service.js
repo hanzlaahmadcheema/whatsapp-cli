@@ -55,15 +55,27 @@ class WhatsAppService extends EventEmitter {
       this._heartbeatTimer.unref();
     }
 
+    this._qrObservers = new WeakSet();
     this.controller.on("state", (s) => {
       const changed = this.state !== s;
       this.state = s;
       if (changed) this.emit("state", s);
-      if (s !== STATE.LINKING) this.latestQr = null;
+      // The wrapper sets CONNECTING immediately before creating the raw client.
+      if (s === STATE.CONNECTING) queueMicrotask(() => this._observeQrDrops());
+      if (s !== STATE.LINKING) {
+        this.latestQr = null;
+        this.qrRefreshStartedAt = null;
+        this.nextQrRefreshAt = 0;
+      }
       this.broadcast({ event: "state", state: s });
     });
     this.controller.on("qr", (qr) => {
-      if (!qr || qr === this.latestQr) return;
+      this._observeQrDrops();
+      if (!qr || qr === this.latestQr) {
+        console.info(qr ? "[daemon] qr duplicate" : "[daemon] qr empty");
+        return;
+      }
+      this.qrRefreshStartedAt = null;
       this.latestQr = qr;
       this.lastQrAt = Date.now();
       this.account = null;
@@ -126,6 +138,7 @@ class WhatsAppService extends EventEmitter {
     // "reconnect" once the session comes back (ready after a disconnect).
     this.lastDisconnectAt = null;
     this.lastQrAt = null;
+    this.qrRefreshStartedAt = null;
     this.nextQrRefreshAt = 0;
     this.qrRefreshing = false;
     this._wasDisconnected = false;
@@ -435,28 +448,64 @@ class WhatsAppService extends EventEmitter {
     return { event: "qr", qr: this.latestQr, expiresAt, remainingMs: expiresAt - now };
   }
 
+  // WhatsAppClient filters these events before the controller sees them.
+  // Observe the decision before its handler updates latestQr. Never log the code.
+  _observeQrDrops() {
+    const client = this.client;
+    if (!client?.prependListener || this._qrObservers.has(client)) return;
+    this._qrObservers.add(client);
+    client.prependListener("qr", (qr) => {
+      if (client !== this.client) console.info("[daemon] qr obsolete");
+      else if (!qr) console.info("[daemon] qr empty");
+      else if (qr === this.controller.client.latestQr) console.info("[daemon] qr duplicate");
+    });
+  }
+
   async refreshStaleQr() {
     // Only an active admin login stream requests rotations. Multiple open
     // terminals/tabs share this throttle. Never reuse the old value.
     const now = Date.now();
-    if (this.state !== STATE.LINKING || this.currentQrEvent(now) ||
-        now < this.nextQrRefreshAt || this.qrRefreshing) return;
-    const page = this.client?.pupPage;
-    if (!page || page.isClosed?.()) return;
+    if (this.state !== STATE.LINKING || this.currentQrEvent(now)) return;
+    if (now < this.nextQrRefreshAt || this.qrRefreshing) {
+      console.info("[daemon] qr refresh throttled");
+      return;
+    }
     this.nextQrRefreshAt = now + 10_000;
+    const page = this.client?.pupPage;
+    if (!page || page.isClosed?.()) {
+      console.info("[daemon] qr page unavailable");
+      return "recover";
+    }
+    console.info("[daemon] qr page open");
     this.qrRefreshing = true;
     try {
-      // Same unpaired-state check and refresh command used by the pinned
-      // whatsapp-web.js Client.inject. Only a real qr event repopulates the UI.
-      await withTimeout(page.evaluate(() => {
+      // A successful command is not a fresh QR. Allow a full display window
+      // for a rotation, then recheck the socket before escalating to recovery.
+      const expired = this.qrRefreshStartedAt != null && now - this.qrRefreshStartedAt >= QR_WINDOW_MS;
+      const state = await withTimeout(page.evaluate(async (expired) => {
         const state = window.require("WAWebSocketModel").Socket.state;
-        if (state === "UNPAIRED" || state === "UNPAIRED_IDLE") {
-          return window.require("WAWebCmd").Cmd.refreshQR();
-        }
-      }), 5000);
-    } catch {
-      // A navigation can invalidate the page. Keep waiting for a fresh event.
-      if (!this.currentQrEvent() && this.state === STATE.LINKING) this.broadcast({ event: "qr_refreshing" });
+        if (!["PAIRING", "UNPAIRED", "UNPAIRED_IDLE"].includes(state)) return null;
+        if (!expired) await window.require("WAWebCmd").Cmd.refreshQR();
+        return state;
+      }, expired), 5000);
+      if (!["PAIRING", "UNPAIRED", "UNPAIRED_IDLE"].includes(state)) {
+        console.info("[daemon] qr refresh skipped for socket state");
+        this.qrRefreshStartedAt = null;
+        return;
+      }
+      console.info("[daemon] qr socket", state);
+      if (page !== this.client?.pupPage || this.state !== STATE.LINKING || this.currentQrEvent()) return;
+      if (expired) {
+        console.info("[daemon] qr refresh produced no new code");
+        return "recover";
+      }
+      this.qrRefreshStartedAt ??= now;
+    } catch (err) {
+      console.info(err?.message === "probe timeout" ? "[daemon] qr evaluation timeout" : "[daemon] qr evaluation threw");
+      if (page === this.client?.pupPage && this.state === STATE.LINKING && !this.currentQrEvent()) {
+        this.broadcast({ event: "qr_refreshing" });
+        return "recover";
+      }
     } finally {
       this.qrRefreshing = false;
     }
