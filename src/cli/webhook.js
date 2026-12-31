@@ -21,11 +21,15 @@ function readSecretFromFlags(flags) {
     }
   }
 
-  // 2. Secret file (permission-restricted file preference)
+  // 2. Secret file, or the secret value itself:
+  //    --secret-file <path> reads the file when it exists;
+  //    --secret-file <secret> accepts the value directly (e.g. on Windows,
+  //    where stdin EOF is awkward). Direct values can leak into shell
+  //    history, so stdin/file remain the recommended routes.
   if (flags["secret-file"]) {
     const filePath = path.resolve(flags["secret-file"]);
     if (!fs.existsSync(filePath)) {
-      throw new Error(`Secret file does not exist: "${filePath}"`);
+      return String(flags["secret-file"]).trim();
     }
     try {
       return fs.readFileSync(filePath, "utf8").trim();
@@ -872,7 +876,7 @@ ${pc.bold("Options:")}
   --allow-localhost   Permit loopback / localhost destinations
   --allow-lan         Permit private RFC1918 LAN destinations
   --secret-stdin      Read signing secret from stdin (recommended; no shell history leak)
-  --secret-file <path> Read signing secret from permission-restricted file (0600)
+  --secret-file <path|secret> Read signing secret from file, or accept the secret value directly
   --secret-env <var>  Read signing secret from environment variable (inspectable via /proc)
   --status <status>   Filter deliveries by status (pending, failed, succeeded, dead_letter)
   --limit <n>         Pagination limit
@@ -882,4 +886,5 @@ ${pc.bold("Options:")}
 
 module.exports = {
   cmdWebhook,
+  readSecretFromFlags,
 };
