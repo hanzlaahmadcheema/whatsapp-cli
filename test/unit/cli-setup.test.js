@@ -5,7 +5,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { PassThrough } = require("node:stream");
+const { stripVTControlCharacters } = require("node:util");
 const { setupLogin, setupWebhook } = require("../../src/cli/setup");
+const { terminalPrompt } = require("../../src/cli/lib/prompt");
 const { resolveEndpoint } = require("../../src/cli/webhook");
 const { guidedSetup } = require("../../src/daemon/webhook-routes");
 const { createEndpoint, listEndpoints, listRules, resolveDestinations, updateRule } = require("../../src/webhook");
@@ -18,6 +21,37 @@ function mockPrompt(answers) {
     return answers.shift();
   } };
 }
+
+test("terminal prompts stay visible and submit with one Enter while secrets stay hidden", { timeout: 2000 }, async (t) => {
+  const input = new PassThrough();
+  input.isTTY = true;
+  input.setRawMode = () => {};
+  const output = new PassThrough();
+  output.isTTY = true;
+  output.columns = 120;
+  let rendered = "";
+  output.on("data", (chunk) => { rendered += chunk; });
+  const prompt = terminalPrompt(input, output);
+  t.after(() => prompt.close());
+
+  for (const [label, value] of [
+    ["Receiving service: ", "1"],
+    ["Webhook address: ", "https://example.net/hook"],
+    ["Sender phone number: ", "+15551234567"],
+  ]) {
+    const answer = prompt.ask(label);
+    // readline erases the current line before drawing its prompt.
+    const visiblePrompt = stripVTControlCharacters(rendered.split("\x1b[0J").at(-1));
+    input.write(value + "\r");
+    assert.equal(await answer, value);
+    assert.equal(visiblePrompt, label);
+  }
+  const secret = prompt.ask("Signing secret: ", { secret: true });
+  input.write("mock-secret\r");
+  assert.equal(await secret, "mock-secret");
+  assert.match(rendered, /Signing secret: /);
+  assert.doesNotMatch(rendered, /mock-secret/);
+});
 
 test("webhook setup validates inputs and lets the user correct the profile and secret after a 401", async () => {
   const prompt = mockPrompt(["other", "1", "example.net", "https://example.net/hook",

@@ -22,9 +22,9 @@ function terminalPrompt(input = process.stdin, output = process.stdout) {
   return {
     async ask(label, { secret = false } = {}) {
       hidden = secret;
-      output.write(label);
+      if (secret) output.write(label);
       try {
-        return (await reader.question("", { signal: cancel.signal })).trim();
+        return (await reader.question(secret ? "" : label, { signal: cancel.signal })).trim();
       } catch (error) {
         if (cancel.signal.aborted) {
           const stopped = new Error("Setup cancelled. Run the command again when you’re ready.");
