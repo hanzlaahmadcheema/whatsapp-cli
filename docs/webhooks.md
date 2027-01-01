@@ -2,6 +2,25 @@
 
 A high-performance, durable, and platform-independent webhook notification system for the WhatsApp CLI and background daemon.
 
+## Guided webhook setup
+
+From the WhatsApp CLI folder, open a terminal and paste:
+
+```text
+node bin/wa.js setup webhook
+```
+
+1. Select **OpenBot**, **Generic**, or **Custom**. Custom receivers use the Generic signing profile. For a CRM, choose the profile its webhook settings specify.
+2. Paste the HTTPS webhook address from the service that will receive your messages.
+3. Enter the number that should trigger the webhook, including its country code, or type `all` for all eligible incoming messages on this WhatsApp session. A number matches direct messages from that sender.
+4. Paste the signing secret your service provided and press Enter. Nothing is displayed as you paste. If the service rejects authentication, confirm the profile and paste the secret again.
+
+After a successful test, setup turns on the webhook. For a single sender, it also saves a sender rule and an allowlist. Other webhooks continue to use their own rules. If WhatsApp could only verify the phone number, send a message from that contact to confirm delivery. A failed test saves no destination.
+
+If the address is already registered, you can manage it using the address in place of an ID. For example, type `node bin/wa.js webhook set-secret`, add a space, paste the address in quotes, and press Enter. The next prompt hides the secret. The same address works with `webhook get`, `test`, `update`, `delete`, and the `--endpoint` filter on `webhook deliveries`.
+
+The wizard uses the normal HTTPS and destination restrictions. Use the existing manual commands for local receivers or advanced routing. Follow your CRM's own connection page if it also asks for a WhatsApp CLI API key.
+
 ---
 
 ## 1. Architecture Overview
@@ -537,5 +556,4 @@ wa webhook route delete route_abc123
 | `POST` | `/webhooks/routes/fallback` | Set fallback endpoint `{ endpointId, enabled }` |
 | `GET` | `/webhooks/routes/endpoints/:id` | Get endpoint allowlist and exclusion rules |
 | `POST` | `/webhooks/routes/endpoints/:id` | Set endpoint allowlist and exclusion `{ allowlist, exclusion }` |
-
 

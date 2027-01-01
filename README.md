@@ -93,39 +93,33 @@ For detailed operating system prerequisites and installation instructions, see t
 
 ---
 
-## Quick Start (3 Minutes)
+## Quick start
 
-### 1. Requirements
-- Node.js >= 18.0.0
-- Git
-- A mobile phone with WhatsApp installed
+Install Git and Node.js 18 or later, and have your phone with WhatsApp nearby.
+Open Windows Terminal, PowerShell or a Linux terminal. Paste each line and press Enter.
 
-### 2. Install
-```bash
+```text
 git clone https://github.com/hanzlaahmadcheema/whatsapp-cli.git
 cd whatsapp-cli
-
-# Install dependencies (automatically applies compatibility patch)
 npm install
-
-# Expose 'wa' globally
-npm link
+node bin/wa.js setup login
 ```
 
-### 3. Link Your WhatsApp Account
-```bash
-wa login
-```
-Keep the interactive terminal open. It replaces the QR code automatically and hides expired codes. If your phone reports an expired code, wait for the next square. Scan the terminal QR code in WhatsApp (**Settings** > **Linked Devices** > **Link a device**). The session persists locally in `.wwebjs_auth/` — you only need to scan once.
+On your phone, open **WhatsApp → Linked devices → Link a device**, then scan the square in the terminal. If it expires, wait for a new one. When the terminal says the number is linked, try:
 
-### 4. Basic Usage
-```bash
-wa status                                    # verify connection and daemon state
-wa chats                                     # list recent conversations
-wa send 15551234567 "Hello from WhatsApp CLI" # send a message
-wa send-image 15551234567 photo.jpg "Caption" # send a photo
-wa send-file 15551234567 document.pdf         # send a document
-wa tui                                       # launch interactive terminal UI
+```text
+node bin/wa.js status
+node bin/wa.js chats
+node bin/wa.js setup webhook
+```
+
+The webhook wizard asks for the receiving service, its HTTPS address and signing secret, and whose messages to forward. Paste the secret at the hidden prompt and press Enter. The wizard sends a test without sharing any WhatsApp messages. Read the [webhook walkthrough](./docs/webhooks.md#guided-webhook-setup) for details.
+
+If you installed the `wa` shortcut with `npm link`, you can use it in place of `node bin/wa.js`. These commands open numbered lists:
+
+```text
+node bin/wa.js transcribe show
+node bin/wa.js download-media
 ```
 
 ---
@@ -134,6 +128,7 @@ wa tui                                       # launch interactive terminal UI
 
 | Command | Description |
 | :--- | :--- |
+| `wa setup login` / `wa setup webhook` | Link your number or connect a service by answering prompts |
 | `wa login` | Display QR code to link device; skips if already authenticated |
 | `wa status` | Show daemon state (`ready`, `linking`, `recovering`), linked account, port, and PID |
 | `wa chats [--limit N]` | List recent conversations with unread badges and snippets |

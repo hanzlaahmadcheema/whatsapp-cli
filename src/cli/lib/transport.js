@@ -102,6 +102,9 @@ async function ensureDaemon(opts = {}) {
       // in case Node is temporarily busy with heavy serialization.
       const h2 = await health(base, d.token, 4000);
       if (h2.ok) return { base, token: d.token, started: false };
+      if (opts.leaveRunning) {
+        throw new Error("The WhatsApp background service is running but did not respond. Try wa status again in a minute.");
+      }
       // Daemon process is alive but unresponsive after multiple attempts.
       // Terminate the unresponsive process before spawning a replacement to prevent duplicate daemons.
       try {

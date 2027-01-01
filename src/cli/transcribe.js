@@ -1,5 +1,8 @@
 "use strict";
 
+const { explainError } = require("./lib/errors");
+const { pickItem } = require("./lib/lookup");
+
 const { ensureDaemon, request } = require("./lib/transport");
 const { ROUTES } = require("../ipc/protocol");
 const { DEFAULT_MODEL_KEY, DEFAULT_MODEL_REPO } = require("../transcription/constants");
@@ -14,7 +17,7 @@ async function getClient() {
  * Main entry point for `wa transcribe <subcommand>`
  */
 async function cmdTranscribe(argv) {
-  const sub = argv.positional[0] || "status";
+  const sub = argv.flags?.help || argv.flags?.h ? "help" : argv.positional[0] || "status";
   const restPositional = argv.positional.slice(1);
   const flags = argv.flags || {};
 
@@ -48,7 +51,7 @@ async function transcribeStatus(flags) {
   const res = await request(base, token, "GET", `${ROUTES.TRANSCRIPTION}/status`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to fetch transcription status")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to fetch transcription status", "Run wa transcribe list to find a voice note, or wa transcribe status to check setup."))}`);
     process.exit(1);
   }
 
@@ -96,7 +99,7 @@ async function transcribeList(flags) {
 
   const res = await request(base, token, "GET", url);
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to list transcripts")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to list transcripts", "Run wa transcribe list to find a voice note, or wa transcribe status to check setup."))}`);
     process.exit(1);
   }
 
@@ -135,7 +138,7 @@ async function transcribeList(flags) {
         statusText = pc.dim(t.status || "pending");
     }
 
-    const shortId = t.messageId ? (t.messageId.length > 18 ? t.messageId.slice(0, 18) + "..." : t.messageId) : "-";
+    const shortId = t.messageId || "-";
     const lang = t.language || "-";
     const dur = t.duration ? `${Number(t.duration).toFixed(1)}s` : "-";
     const dateStr = t.createdAt ? new Date(t.createdAt).toLocaleTimeString() : "-";
@@ -161,6 +164,15 @@ async function transcribeList(flags) {
 }
 
 async function transcribeShow(messageId, flags) {
+  if (!messageId && process.stdin.isTTY && process.stdout.isTTY) {
+    const { base, token } = await getClient();
+    const recent = await request(base, token, "GET", `${ROUTES.TRANSCRIPTION}/list?limit=10`);
+    if (!recent.ok) throw new Error("Could not read recent transcripts. Run wa transcribe status to check setup.");
+    const item = await pickItem(recent.transcripts || [], "transcripts", (entry) =>
+      (entry.text || (entry.status === "failed" ? "Transcription failed" : "Voice note")).slice(0, 80));
+    if (!item) return;
+    messageId = item.messageId;
+  }
   if (!messageId) {
     console.error(`${EMOJI.fail} ${pc.red("Error:")} Message ID is required. Example: wa transcribe show <message-id>`);
     process.exit(1);
@@ -175,7 +187,7 @@ async function transcribeShow(messageId, flags) {
   );
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || `Transcript not found for "${messageId}"`)}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, `Transcript not found for "${messageId}"`, "Run wa transcribe list to find a voice note, or wa transcribe status to check setup."))}`);
     process.exit(1);
   }
 
@@ -273,7 +285,7 @@ async function transcribeRetry(messageId, flags) {
   });
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to retry transcription")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to retry transcription", "Run wa transcribe list to find a voice note, or wa transcribe status to check setup."))}`);
     process.exit(1);
   }
 
@@ -292,7 +304,7 @@ async function transcribeRun(messageId, flags) {
   });
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to enqueue transcription")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to enqueue transcription", "Run wa transcribe list to find a voice note, or wa transcribe status to check setup."))}`);
     process.exit(1);
   }
 
@@ -301,10 +313,10 @@ async function transcribeRun(messageId, flags) {
 
 function transcribeHelp() {
   console.log(`
-${header("wa transcribe — Local Whisper Speech-to-Text")}
+${header("wa transcribe — Voice note transcripts")}
 
 ${pc.bold("USAGE")}
-  ${pc.cyan("wa transcribe status")}                         Check Whisper STT engine, model cache, and queue diagnostics
+  ${pc.cyan("wa transcribe status")}                         Check if voice note transcription is ready
   ${pc.cyan("wa transcribe list [--limit <n>] [--status <s>]")} List recent audio transcription records
   ${pc.cyan("wa transcribe show <message-id>")}               View full transcript, segments, RTL formatting, and timestamps
   ${pc.cyan("wa transcribe retry <message-id>")}              Re-enqueue a failed transcription job
