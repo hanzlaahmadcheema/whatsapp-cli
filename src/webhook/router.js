@@ -478,7 +478,7 @@ function isSenderBlocked(messageOrPayload, customDir, options = {}) {
 function resolveDestinations(payload, availableEndpoints, customDir, options = {}) {
   if (!availableEndpoints?.length) return [];
   const config = options.routingConfig || loadRoutingConfig(customDir);
-  const guided = availableEndpoints.filter((endpoint) => endpoint.guidedScope);
+  const guided = availableEndpoints.filter((endpoint) => endpoint.guidedScope && endpoint.guidedScope !== "self");
   const regular = availableEndpoints.filter((endpoint) => !endpoint.guidedScope);
   const rules = config.rules || [];
   const destinations = resolveLegacyDestinations(payload, regular, customDir, {
@@ -679,6 +679,18 @@ function resolveLegacyDestinations(payload, availableEndpoints, customDir, optio
 
   // Precedence 5: No delivery when no eligible destination exists and fallback is disabled
   return [];
+}
+
+function resolveSelfChatDestinations(payload, endpoints, addresses, dataDir) {
+  const config = loadRoutingConfig(dataDir);
+  if (addresses.some((from) => isSenderBlocked({ from }, dataDir, { routingConfig: config }))) return [];
+  const matches = (value) => addresses.includes(normalizeContact(value)?.canonicalJid);
+  return endpoints.filter((endpoint) => endpoint.guidedScope === "self"
+    && getEndpointAllowlist(endpoint, config).some(matches)
+    && !getEndpointExclusions(endpoint, config).some(matches)
+    && config.rules.some((rule) => rule.endpointId === endpoint.id && rule.enabled !== false
+      && (!rule.events || rule.events.includes(payload.event))
+      && (matches(rule.contact) || rule.aliases?.some(matches))));
 }
 
 /**
@@ -1125,6 +1137,7 @@ module.exports = {
   loadRoutingConfig,
   saveRoutingConfig,
   resolveDestinations,
+  resolveSelfChatDestinations,
   validateEndpointReference,
   addRule,
   updateRule,

@@ -5,7 +5,7 @@ const { normalizePrivacy } = require("./types");
 const defaultStore = require("./store");
 const { CheckpointStore } = require("./checkpoint-store");
 const { MessageRecoveryCoordinator } = require("./recovery");
-const { WebhookRouter } = require("./router");
+const { WebhookRouter, resolveSelfChatDestinations } = require("./router");
 const { isAudioMessage } = require("../transcription/detector");
 
 /**
@@ -476,6 +476,8 @@ class WebhookBridge {
 
     // Subscriptions
     this._unsubService = null;
+    this._selfChatListener = null;
+    this._selfChatReadyListener = null;
     this._clientListeners = [];
     this._started = false;
   }
@@ -510,6 +512,21 @@ class WebhookBridge {
           this.handleBroadcastEvent(rawEvent);
         } catch (_) {}
       });
+    }
+    if (typeof this.service?.prepareSelfChat === "function") {
+      this._selfChatListener = (message, addresses, key) => {
+        try { this.ingestSelfChat(message, addresses, key); } catch {}
+      };
+      this._selfChatReadyListener = () => {
+        try {
+          if (this.store.listEndpoints(this.dataDir).some((endpoint) => endpoint.guidedScope === "self")) {
+            this.service.prepareSelfChat().catch(() => {});
+          }
+        } catch {}
+      };
+      this.service.on("self_chat_message", this._selfChatListener);
+      this.service.on("ready", this._selfChatReadyListener);
+      this._selfChatReadyListener();
     }
 
     // 2. Attach to client-level ack and update events if client is available
@@ -659,6 +676,12 @@ class WebhookBridge {
     if (this._unsubService) {
       this._unsubService();
       this._unsubService = null;
+    }
+    if (this._selfChatListener) {
+      this.service.removeListener("self_chat_message", this._selfChatListener);
+      this.service.removeListener("ready", this._selfChatReadyListener);
+      this._selfChatListener = null;
+      this._selfChatReadyListener = null;
     }
 
     for (const { emitter, event, fn } of this._clientListeners) {
@@ -1073,14 +1096,14 @@ class WebhookBridge {
    * Strictly enforces event eligibility before queue insertion.
    * Applies endpoint-specific privacy settings and enqueues asynchronously.
    */
-  dispatchToSubscribers(eventType, payload) {
+  dispatchToSubscribers(eventType, payload, selfAddresses) {
     if (!this.queue) return;
 
     // Centralized eligibility check before queue insertion:
     // Excluded events (session.state, message.ack, message.updated, message.sent, etc.)
     // are rejected even when an endpoint subscribes to "*"
     const accountInfo = resolveAccountInfo(this, { account: payload?.account });
-    if (!isEventEligible(eventType, payload, accountInfo, { dataDir: this.dataDir })) {
+    if (!selfAddresses && !isEventEligible(eventType, payload, accountInfo, { dataDir: this.dataDir })) {
       return;
     }
 
@@ -1095,7 +1118,9 @@ class WebhookBridge {
 
     // Apply Universal Contact-Based Webhook Routing
     let targetEndpoints = endpoints.filter((endpoint) => !endpoint.guidedScope);
-    if (this.router && typeof this.router.resolveDestinations === "function") {
+    if (selfAddresses) {
+      targetEndpoints = resolveSelfChatDestinations(payload, endpoints, selfAddresses, this.dataDir);
+    } else if (this.router && typeof this.router.resolveDestinations === "function") {
       try {
         targetEndpoints = this.router.resolveDestinations(
           payload,
@@ -1112,6 +1137,7 @@ class WebhookBridge {
     for (const ep of targetEndpoints) {
       // 1. Strict boundary: Disabled endpoints receive nothing
       if (!ep.enabled) continue;
+      if ((ep.guidedScope === "self") !== Boolean(selfAddresses)) continue;
 
       // 2. Strict boundary: Unsubscribed event types receive nothing
       const subscribed =
@@ -1132,6 +1158,38 @@ class WebhookBridge {
         });
       } catch (_) {}
     }
+  }
+
+  ingestSelfChat(message, addresses, key) {
+    if (!key || !addresses?.includes(message.chatId) || isChannelOrBroadcast(message)) return;
+    const eventId = `evt_self_${key}`;
+    if (this.isDuplicate(eventId) || this.checkpointStore?.isMessageProcessed(eventId)) return;
+    const payload = createEventPayload({
+      event: "message.received",
+      eventId,
+      account: resolveAccountInfo(this),
+      timestamp: message.timestamp,
+      data: {
+        messageId: message.id,
+        chatId: message.chatId,
+        from: message.chatId,
+        to: message.chatId,
+        body: message.body,
+        timestamp: message.timestamp,
+        type: message.type,
+        hasMedia: message.hasMedia,
+        media: message.hasMedia ? { mimetype: message.mimetype, filename: message.filename,
+          filesize: message.filesize, caption: message.caption } : null,
+        hasQuotedMsg: message.hasQuotedMsg,
+        quotedMsg: message.quotedMsg,
+        isGroup: false,
+        fromMe: false,
+        isSelfChat: true,
+      },
+    });
+    this.dispatchToSubscribers(payload.event, payload, addresses);
+    this.markSeen(eventId);
+    this.checkpointStore?.markMessageProcessed(eventId, payload.timestamp);
   }
 
   isDuplicate(key) {

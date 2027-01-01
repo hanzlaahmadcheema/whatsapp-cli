@@ -8,6 +8,7 @@ const { STATE } = require("../ipc/protocol");
 const { ok, fail } = require("../ipc/protocol");
 const stateStore = require("../store/state");
 const { ContactCache, enrichMessageSummary, messageSummary } = require("../conversation");
+const { SelfChat } = require("./self-chat");
 
 // Conservative display window, not a promise of server-side validity.
 const QR_WINDOW_MS = 20_000;
@@ -36,6 +37,7 @@ class WhatsAppService extends EventEmitter {
     const { paths } = require("../config/paths");
     const { PersistentMessageStore, DeliveryStore } = require("../store/message-store");
     const dataDir = opts.dataDir || paths.dataDir;
+    this._selfChat = new SelfChat(dataDir);
     this._messageStore =
       opts.messageStore !== undefined
         ? opts.messageStore
@@ -59,6 +61,7 @@ class WhatsAppService extends EventEmitter {
     this.controller.on("state", (s) => {
       const changed = this.state !== s;
       this.state = s;
+      if (s !== STATE.READY) this._selfChat.reset();
       if (changed) this.emit("state", s);
       // The wrapper sets CONNECTING immediately before creating the raw client.
       if (s === STATE.CONNECTING) queueMicrotask(() => this._observeQrDrops());
@@ -266,6 +269,9 @@ class WhatsAppService extends EventEmitter {
         contactCache: this._contactCache,
         myNumber: this.account?.number,
       });
+      const selfChat = this.state === STATE.READY
+        ? this._selfChat.destination(this.client, msg, summary)
+        : null;
       // Phase 7 — buttons/lists emulation: an inbound (never own) reply
       // of "1", "2", … (or the label text) in a chat with live pending
       // options is normalised to an `interactive_reply` event. The raw
@@ -303,6 +309,10 @@ class WhatsAppService extends EventEmitter {
         event: "message",
         ...summary,
       });
+      if (selfChat) {
+        this.emit("self_chat_message", { ...summary, chatId: selfChat.chat },
+          selfChat.addresses, selfChat.key);
+      }
       if (interactiveReply) {
         this.broadcast({
           event: "interactive_reply",
@@ -415,6 +425,13 @@ class WhatsAppService extends EventEmitter {
       this.lastError = "Account info fetch failed: " + String((err && err.message) || err);
     }
     return this.account;
+  }
+
+  async prepareSelfChat() {
+    if (this.state !== STATE.READY) return null;
+    const client = this.client;
+    const addresses = await this.withClient("prepare self-chat", () => this._selfChat.prepare(client), 10000);
+    return this.state === STATE.READY && this.client === client ? addresses : null;
   }
 
   async refreshContactsCache() {

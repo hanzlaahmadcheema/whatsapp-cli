@@ -38,14 +38,15 @@ const {
 
 async function guidedSetup(server, queue, body, deliver = dispatchWebhookRequest) {
   const requested = body?.sender;
+  const selfChat = body?.profile === "openbot-self";
   const secret = typeof body?.secret === "string" ? body.secret.trim() : "";
-  if (!secret || (requested !== "all" && !isContactJid(requested || ""))) {
+  if (!secret || (!selfChat && requested !== "all" && !isContactJid(requested || ""))) {
     return fail("BAD_SETUP_INPUT", "Enter a signing secret and a phone number with its country code, or choose everyone.");
   }
   let url, profile;
   try {
     url = validateWebhookUrl(body.url).url;
-    profile = normalizeProfile(body.profile);
+    profile = normalizeProfile(selfChat ? "openbot" : body.profile);
   } catch {
     return fail("BAD_SETUP_INPUT", "Check the destination address. Paste the full HTTPS address from the receiving service.");
   }
@@ -53,8 +54,16 @@ async function guidedSetup(server, queue, body, deliver = dispatchWebhookRequest
   const duplicate = () => fail("WEBHOOK_EXISTS", "That address is already set up. Use wa webhook get with the address to check it, or run wa setup webhook with a different address.");
   if (exists()) return duplicate();
 
-  const senders = requested === "all" ? [] : [requested];
-  if (senders.length) {
+  let senders = requested === "all" ? [] : [requested];
+  if (selfChat) {
+    if (server.service?.state !== "ready") {
+      return fail("SELF_CHAT_LOGIN_REQUIRED", "Link your number first with wa setup login, then run wa setup webhook again.");
+    }
+    senders = await server.service.prepareSelfChat?.();
+    if (!senders?.length) {
+      return fail("SELF_CHAT_NOT_READY", "Could not verify your own chat and enable the reply guard. Run npm run patch in the WhatsApp CLI folder, then wa restart and wa setup webhook.");
+    }
+  } else if (senders.length) {
     const service = server.service;
     try {
       const [contact] = await service.withClient("find webhook sender", () =>
@@ -80,18 +89,18 @@ async function guidedSetup(server, queue, body, deliver = dispatchWebhookRequest
   if (exists()) return duplicate();
 
   const endpoint = createEndpoint({
-    url, profile, secret, events: ["*"], routing: { allowlist: senders },
-  }, queue.dataDir, { guidedScope: senders.length ? "sender" : "all" });
+    url, profile, secret, events: selfChat ? ["message.received"] : ["*"], routing: { allowlist: senders },
+  }, queue.dataDir, { guidedScope: selfChat ? "self" : senders.length ? "sender" : "all" });
   try {
     if (senders.length) {
-      addRule({ endpointId: endpoint.id, contact: requested }, queue.dataDir,
+      addRule({ endpointId: endpoint.id, contact: selfChat ? senders[0] : requested }, queue.dataDir,
         { aliases: senders.slice(1) });
     }
   } catch (error) {
     deleteEndpoint(endpoint.id, queue.dataDir);
     throw error;
   }
-  return ok({ delivered: true, phoneOnly: senders.length === 1 });
+  return ok({ delivered: true, phoneOnly: !selfChat && senders.length === 1 });
 }
 
 function parseIfMatch(req) {

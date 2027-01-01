@@ -113,7 +113,17 @@ node bin/wa.js chats
 node bin/wa.js setup webhook
 ```
 
-The webhook wizard asks for the receiving service, its HTTPS address and signing secret, and whose messages to forward. Paste the secret at the hidden prompt and press Enter. The wizard sends a test without sharing any WhatsApp messages. Read the [webhook walkthrough](./docs/webhooks.md#guided-webhook-setup) for details.
+The webhook wizard asks for the receiving service, its HTTPS address and signing secret. For ordinary webhooks, it also asks whose messages to forward. Paste the secret at the hidden prompt and press Enter. The wizard sends a test without sharing any WhatsApp messages. Read the [webhook walkthrough](./docs/webhooks.md#guided-webhook-setup) for details.
+
+### Talk to your OpenBot agent in your own WhatsApp chat
+
+After linking your number, run:
+
+```text
+node bin/wa.js setup webhook
+```
+
+Press Enter for **Self-chat agent (OpenBot)**. Paste your OpenBot webhook address and signing secret. Once the test succeeds, open **Message yourself** in WhatsApp and type a message. Your OpenBot agent should reply into that same chat using its WhatsApp CLI connection. [Self-chat setup and troubleshooting](./docs/webhooks.md#self-chat-agent-openbot)
 
 If you installed the `wa` shortcut with `npm link`, you can use it in place of `node bin/wa.js`. These commands open numbered lists:
 

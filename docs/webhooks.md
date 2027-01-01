@@ -10,9 +10,9 @@ From the WhatsApp CLI folder, open a terminal and paste:
 node bin/wa.js setup webhook
 ```
 
-1. Select **OpenBot**, **Generic**, or **Custom**. Custom receivers use the Generic signing profile. For a CRM, choose the profile its webhook settings specify.
+1. Select **Self-chat agent (OpenBot)**, **OpenBot**, **Generic**, or **Custom**. Self-chat is the default. Custom receivers use the Generic signing profile. For a CRM, choose the profile its webhook settings specify.
 2. Paste the HTTPS webhook address from the service that will receive your messages.
-3. Enter the number that should trigger the webhook, including its country code, or type `all` for all eligible incoming messages on this WhatsApp session. A number matches direct messages from that sender.
+3. For profiles other than Self-chat, enter the number that should trigger the webhook, including its country code, or type `all` for all eligible incoming messages on this WhatsApp session. A number matches direct messages from that sender.
 4. Paste the signing secret your service provided and press Enter. Nothing is displayed as you paste. If the service rejects authentication, confirm the profile and paste the secret again.
 
 After a successful test, setup turns on the webhook. For a single sender, it also saves a sender rule and an allowlist. Other webhooks continue to use their own rules. If WhatsApp could only verify the phone number, send a message from that contact to confirm delivery. A failed test saves no destination.
@@ -20,6 +20,27 @@ After a successful test, setup turns on the webhook. For a single sender, it als
 If the address is already registered, you can manage it using the address in place of an ID. For example, type `node bin/wa.js webhook set-secret`, add a space, paste the address in quotes, and press Enter. The next prompt hides the secret. The same address works with `webhook get`, `test`, `update`, `delete`, and the `--endpoint` filter on `webhook deliveries`.
 
 The wizard uses the normal HTTPS and destination restrictions. Use the existing manual commands for local receivers or advanced routing. Follow your CRM's own connection page if it also asks for a WhatsApp CLI API key.
+
+### Self-chat agent (OpenBot)
+
+```text
+wa setup login
+wa setup webhook
+```
+
+Press Enter to choose **Self-chat agent (OpenBot)**. Paste the HTTPS webhook address and the signing secret from OpenBot, then press Enter. Setup verifies the linked account and creates the rule for your own chat. The test contains no WhatsApp message content.
+
+When setup succeeds, open **Message yourself** in WhatsApp and send a message. The webhook sends one OpenBot-signed `message.received` event with `data.isSelfChat: true`. Configure your agent to reply through the same WhatsApp CLI daemon using the event's `data.chatId` as its destination. The launcher accepts the phone address or WhatsApp's linked identity when the session verifies it. The daemon records outbound IDs before sending so the agent's reply stays out of the webhook, even if WhatsApp reports it before the send command returns. This route watches new messages while the daemon is running.
+
+For unattended setup, provide the webhook address and use a secret file or environment variable:
+
+```text
+wa setup webhook --profile openbot-self --url "https://your-openbot.example/webhook" --secret-file "openbot-secret.txt"
+```
+
+`wa webhook add <url> --profile openbot-self --secret-env OPENBOT_SECRET` is also supported. Use a dedicated OpenBot webhook address if your current address already has an ordinary sender route. Self-chat sends one message event with text or attachment metadata. It does not process self-chat audio through the incoming TinyASR queue.
+
+If setup reports that it cannot verify the chat and enable the reply guard after an upgrade, run `npm run patch` from the WhatsApp CLI folder, then `wa restart` and retry setup. A fresh `npm install` applies the patch automatically.
 
 ---
 

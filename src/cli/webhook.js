@@ -8,7 +8,7 @@ const { ensureDaemon, request } = require("./lib/transport");
 const { ROUTES } = require("../ipc/protocol");
 const { pc, EMOJI, header, section, pair, table, delimiter } = require("./lib/theme");
 const { terminalPrompt } = require("./lib/prompt");
-const { deliveryProblem } = require("./setup");
+const { cmdSetup, deliveryProblem } = require("./setup");
 const { normalizeContact } = require("../webhook/router");
 const { listEndpoints, setEndpointSecret } = require("../webhook/store");
 const { paths } = require("../config/paths");
@@ -213,7 +213,7 @@ async function webhookList(flags) {
     rows.push([
       pc.cyan(ep.id),
       ep.name || pc.dim("(none)"),
-      ep.profile || "generic",
+      ep.guidedScope === "self" ? "openbot-self" : ep.profile || "generic",
       statusText,
       eventsText,
       ep.url,
@@ -225,6 +225,9 @@ async function webhookList(flags) {
 
 async function webhookAdd(positional, flags) {
   const url = positional[0] || flags.url;
+  if (flags.profile === "openbot-self") {
+    return cmdSetup({ positional: ["webhook"], flags: { ...flags, url } });
+  }
   if (!url) {
     console.error(`${EMOJI.fail} ${pc.red("Webhook destination URL is required.")}`);
     console.error(`Usage: ${pc.cyan("wa webhook add <url> [--profile <generic|openbot>] [--name <name>] [--events <events>]")}`);
@@ -273,7 +276,7 @@ async function webhookAdd(positional, flags) {
   console.log(`\n${EMOJI.ok} ${pc.green("Webhook endpoint registered successfully!")}\n`);
   console.log(pair("ID", pc.cyan(ep.id)));
   if (ep.name) console.log(pair("Name", ep.name));
-  console.log(pair("Profile", ep.profile || "generic"));
+  console.log(pair("Profile", ep.guidedScope === "self" ? "openbot-self" : ep.profile || "generic"));
   console.log(pair("URL", ep.url));
   console.log(pair("Status", ep.enabled ? pc.green("enabled") : pc.red("disabled")));
   console.log(pair("Events", ep.events.join(", ")));
@@ -308,7 +311,7 @@ async function webhookGet(id, flags) {
   console.log(`\n${pc.bold("Webhook Endpoint Details:")}\n`);
   console.log(pair("ID", pc.cyan(ep.id)));
   console.log(pair("Name", ep.name || pc.dim("(none)")));
-  console.log(pair("Profile", ep.profile || "generic"));
+  console.log(pair("Profile", ep.guidedScope === "self" ? "openbot-self" : ep.profile || "generic"));
   console.log(pair("URL", ep.url));
   console.log(pair("Status", ep.enabled ? pc.green("enabled") : pc.red("disabled")));
   console.log(pair("Secret", pc.dim(ep.secret)));
@@ -948,7 +951,7 @@ ${pc.bold("Route Actions:")}
   wa webhook route block-bots [opts]         Toggle bot auto-blocking (@bot, Meta AI)
 
 ${pc.bold("Options:")}
-  --profile <profile> Signing profile: "generic" (default) or "openbot"
+  --profile <profile> Choose "generic", "openbot", or "openbot-self" when adding a webhook
   --name <str>        Human-readable endpoint label
   --events <list>     Comma-separated event names (default: "*")
   --allow-localhost   Permit loopback / localhost destinations
