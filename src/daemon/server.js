@@ -21,6 +21,7 @@ const { ApiKeyStore, requiredScope, scopeAllows } = require("./api-keys");
 class DaemonServer {
   constructor({
     service,
+    scheduler = null,
     port = 0,
     host = "127.0.0.1",
     token = null,
@@ -41,6 +42,7 @@ class DaemonServer {
     sessionName = "session",
   } = {}) {
     this.service = service;
+    this.scheduler = scheduler;
     this.host = host;
     this.port = port;
     this.sessionName = sessionName;
@@ -95,6 +97,7 @@ class DaemonServer {
       this.server.once("error", reject);
       this.server.listen(this.port, this.host, () => {
         this.port = this.server.address().port;
+        this.scheduler?.start();
         resolve(this.port);
       });
     });
@@ -125,6 +128,7 @@ class DaemonServer {
   }
 
   stop() {
+    this.scheduler?.stop();
     if (this._transcriptionManager) {
       this._transcriptionManager.stop();
       this._transcriptionManager = null;
@@ -261,6 +265,9 @@ class DaemonServer {
     }
     if (pathname === ROUTES.SEND && method === "POST") {
       return this.withBody(req, res, (body) => this.handleSend(res, body));
+    }
+    if (pathname === ROUTES.SCHEDULE || pathname.startsWith(ROUTES.SCHEDULE + "/")) {
+      return this.handleSchedule(req, res, pathname, method);
     }
     // Phase 7 — polls: POST /send-poll {to, question, options, allowMultiple?}.
     if (pathname === ROUTES.SEND_POLL && method === "POST") {
@@ -709,6 +716,43 @@ class DaemonServer {
     }
     const result = await this.service.send({ to, body: message, quotedMessageId, options });
     return this.json(res, this.resultStatus(result), result);
+  }
+
+  handleSchedule(req, res, pathname, method) {
+    if (!this.scheduler) {
+      return this.json(res, 503, fail("SCHEDULE_UNAVAILABLE", "Scheduling is unavailable on this daemon."));
+    }
+    const send = (action, successStatus = 200) => {
+      try {
+        const result = action();
+        const status = result.ok ? successStatus : {
+          SCHEDULE_NOT_FOUND: 404,
+          SCHEDULE_TOO_LATE: 409,
+          SCHEDULE_LOGIN_REQUIRED: 409,
+        }[result.error?.code] || 400;
+        return this.json(res, status, result);
+      } catch {
+        return this.json(res, 503, fail("SCHEDULE_STORAGE_ERROR", "Could not access the saved schedule. Check storage permissions and try again."));
+      }
+    };
+    if (pathname === ROUTES.SCHEDULE && method === "GET") {
+      const all = new URL(req.url, "http://localhost").searchParams.get("all") === "true";
+      return send(() => ok({ items: this.scheduler.list(all) }));
+    }
+    if (pathname === ROUTES.SCHEDULE && method === "POST") {
+      return this.withBody(req, res, (body) => send(() => this.scheduler.add(body || {}), 201));
+    }
+    const match = /^\/schedule\/([0-9a-f-]{36})(\/cancel)?$/i.exec(pathname);
+    if (match && !match[2] && method === "GET") {
+      return send(() => {
+        const item = this.scheduler.get(match[1]);
+        return item ? ok({ item }) : fail("SCHEDULE_NOT_FOUND", "No message has that schedule ID. Run wa schedule list --all.");
+      });
+    }
+    if (match && match[2] && method === "POST") {
+      return send(() => this.scheduler.cancel(match[1]));
+    }
+    return this.json(res, 404, fail("SCHEDULE_NOT_FOUND", "Run wa schedule --help for scheduling commands."));
   }
 
   // Phase 7 — POST /send-poll {to, question, options: [2–12 strings],

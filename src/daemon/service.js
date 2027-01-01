@@ -163,7 +163,8 @@ class WhatsAppService extends EventEmitter {
               sendFn: (item) =>
                 item.kind === "media"
                   ? this._sendMediaDirect({ to: item.to, media: item.media, options: item.options })
-                  : this._sendDirect({ to: item.to, body: item.body, quotedMessageId: item.quotedMessageId, options: item.options }),
+                  : this._sendDirect({ to: item.to, body: item.body, quotedMessageId: item.quotedMessageId,
+                      options: item.options, scheduleAccount: item.scheduleAccount }),
             })
           : null;
     // Phase 7 — pending interactive options (buttons/lists emulation):
@@ -607,6 +608,16 @@ class WhatsAppService extends EventEmitter {
     return Boolean(this._sendQueue);
   }
 
+  getScheduleAccount() {
+    if (this.state !== STATE.READY) return null;
+    const wid = this.client?.info?.wid;
+    const raw = wid?._serialized || wid?.$1 || (wid?.user && wid?.server ? `${wid.user}@${wid.server}` : "");
+    if (typeof raw !== "string") return null;
+    const account = raw.replace(/:\d+(?=@)/, "").replace(/@s\.whatsapp\.net$/, "@c.us");
+    const { isContactJid, isLidJid } = require("../ipc/jid");
+    return isContactJid(account) || isLidJid(account) ? account : null;
+  }
+
   getQueueConfig() {
     return { ...this._queueConfig };
   }
@@ -649,7 +660,7 @@ class WhatsAppService extends EventEmitter {
   // Phase 7: `options` (buttons/lists emulation) is carried on the queue
   // item untouched; formatting and pending-option registration happen in
   // _sendDirect at drain time, when the messageId is known.
-  async _enqueueText({ to, body, quotedMessageId, options }) {
+  async _enqueueText({ to, body, quotedMessageId, options, scheduleAccount }) {
     if (!to || !body) {
       return fail("BAD_REQUEST", "`to` and `message` are required");
     }
@@ -657,7 +668,7 @@ class WhatsAppService extends EventEmitter {
       const invalid = await this._validateQuotedMessageId(quotedMessageId);
       if (invalid) return invalid;
     }
-    const result = this._sendQueue.enqueue({ to, kind: "text", body, quotedMessageId, options });
+    const result = this._sendQueue.enqueue({ to, kind: "text", body, quotedMessageId, options, scheduleAccount });
     if (!result.ok) return fail(result.code, result.message);
     return ok({
       queued: true,
@@ -711,7 +722,10 @@ class WhatsAppService extends EventEmitter {
     return null;
   }
 
-  async send({ to, body, quotedMessageId, options, ttl = 60000 }) {
+  async send({ to, body, quotedMessageId, options, ttl = 60000, scheduleAccount }) {
+    if (scheduleAccount && this.getScheduleAccount() !== scheduleAccount) {
+      return fail("SCHEDULE_ACCOUNT_CHANGED", "The original WhatsApp account is not connected.");
+    }
     // Phase 7: `options` (buttons/lists emulation) is validated here,
     // up front, so a malformed options value fails fast with 400 in
     // both the direct and the queued path — never after queueing.
@@ -724,9 +738,9 @@ class WhatsAppService extends EventEmitter {
     }
     // Phase 3: queue mode enqueues instead of sending immediately.
     if (this._sendQueue) {
-      return this._enqueueText({ to, body, quotedMessageId, options: validatedOptions });
+      return this._enqueueText({ to, body, quotedMessageId, options: validatedOptions, scheduleAccount });
     }
-    return this._sendDirect({ to, body, quotedMessageId, options: validatedOptions, ttl });
+    return this._sendDirect({ to, body, quotedMessageId, options: validatedOptions, ttl, scheduleAccount });
   }
 
   // The direct (synchronous) send path: what POST /send did before
@@ -735,7 +749,7 @@ class WhatsAppService extends EventEmitter {
   // formatted here and the pending options are registered under the
   // destination chat's JID once the send succeeds, keyed by the
   // returned messageId (so a reply can be matched to this message).
-  async _sendDirect({ to, body, quotedMessageId, options, ttl = 60000 }) {
+  async _sendDirect({ to, body, quotedMessageId, options, ttl = 60000, scheduleAccount }) {
     if (this.state !== STATE.READY) return fail("NOT_READY", "wa daemon is not ready yet. Wait for sync or run `wa status`.");
     const client = this.client;
     if (!client || typeof client.sendMessage !== "function") {
@@ -765,6 +779,9 @@ class WhatsAppService extends EventEmitter {
       const text = hasInteractiveOptions
         ? require("../interactive").formatOptionsMessage({ message: body, options })
         : body;
+      if (scheduleAccount && (this.client !== client || this.getScheduleAccount() !== scheduleAccount)) {
+        return fail("SCHEDULE_ACCOUNT_CHANGED", "The original WhatsApp account is not connected.");
+      }
       const msg = await this.withClient("send", () => client.sendMessage(to, text, sendOptions), ttl);
       if (!msg) return fail("NOT_READY", "WhatsApp page reloaded — reconnecting. Run `wa status` to monitor.");
       // Phase 2: persist outbound delivery state keyed by the returned id.

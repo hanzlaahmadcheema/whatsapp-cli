@@ -8,6 +8,7 @@ const { toJid, isGroupJid, shortJid } = require("../ipc/jid");
 const { ROUTES } = require("../ipc/protocol");
 const { pc, EMOJI, header, section, pair, table, delimiter } = require("./lib/theme");
 const { cmdWebhook } = require("./webhook");
+const { cmdSchedule } = require("./schedule");
 const { cmdTranscribe } = require("./transcribe");
 const { cmdSetup } = require("./setup");
 
@@ -1270,6 +1271,7 @@ const handlers = {
   setup: (argv) => cmdSetup(argv, () => cmdLogin(true)),
   status: cmdStatus,
   send: cmdSend,
+  schedule: cmdSchedule,
   chats: cmdChats,
   contacts: cmdContacts,
   history: cmdHistory,

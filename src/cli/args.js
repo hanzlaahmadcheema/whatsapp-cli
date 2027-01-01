@@ -5,6 +5,7 @@ const COMMANDS = new Set([
   "setup",
   "status",
   "send",
+  "schedule",
   "chats",
   "contacts",
   "history",
