@@ -217,7 +217,7 @@ test("TranscriptionRunner verifies model availability and transcribes audio", as
   const modelStatus = await runner.checkModelStatus();
   assert.equal(modelStatus.ok, true);
   if (!modelStatus.available) {
-    t.skip(`Whisper model is not cached locally: ${modelStatus.modelRepo}`);
+    t.skip(`Transcription model is not cached locally: ${modelStatus.modelRepo || modelStatus.model_repo}`);
     return;
   }
   assert.equal(modelStatus.available, true);
@@ -248,7 +248,7 @@ test("TranscriptionRunner verifies model availability and transcribes audio", as
   assert.equal(result.ok, true);
   assert.equal(typeof result.text, "string");
   assert.equal(typeof result.language, "string");
-  assert.equal(result.model, "whisper-large-v3-turbo");
+  assert.equal(result.model, DEFAULT_TRANSCRIPTION_CONFIG.model);
   assert.ok(result.duration >= 0);
   assert.ok(result.processingTime >= 0);
 
@@ -416,7 +416,7 @@ test("DaemonServer handles /transcription REST endpoints correctly", async (t) =
   assert.equal(statusRes.status, 200);
   assert.equal(statusRes.data.ok, true);
   assert.equal(statusRes.data.enabled, true);
-  assert.equal(statusRes.data.model, "whisper-large-v3-turbo");
+  assert.equal(statusRes.data.model, DEFAULT_TRANSCRIPTION_CONFIG.model);
 
   // 2. GET /transcription/list (initially empty)
   const listRes = await api("/transcription/list");

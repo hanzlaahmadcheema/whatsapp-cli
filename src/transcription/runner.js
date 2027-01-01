@@ -6,8 +6,11 @@ const fs = require("fs");
 const readline = require("readline");
 const {
   DEFAULT_MODEL_KEY,
-  DEFAULT_MODEL_REPO,
-  DEFAULT_CACHE_DIR,
+  WHISPER_MODEL_REPO,
+  WHISPER_CACHE_DIR,
+  TINYASR_MODEL_KEY,
+  TINYASR_MODEL_REPO,
+  TINYASR_CACHE_DIR,
 } = require("./constants");
 
 const ENGINE_SCRIPT = path.join(__dirname, "engine", "transcribe.py");
@@ -36,12 +39,16 @@ function resolvePythonBinary(preferredBin = null) {
 
 class TranscriptionRunner {
   constructor(options = {}) {
+    const tinyasr = (options.modelKey || DEFAULT_MODEL_KEY) === TINYASR_MODEL_KEY;
+    this.engineScript = tinyasr
+      ? path.join(__dirname, "engine", "tinyasr.py")
+      : ENGINE_SCRIPT;
     this.options = {
       modelKey: options.modelKey || DEFAULT_MODEL_KEY,
-      modelRepo: options.modelRepo || DEFAULT_MODEL_REPO,
-      modelDir: options.modelDir || DEFAULT_CACHE_DIR,
-      device: options.device || "auto",
-      computeType: options.computeType || "auto",
+      modelRepo: options.modelRepo || (tinyasr ? TINYASR_MODEL_REPO : WHISPER_MODEL_REPO),
+      modelDir: options.modelDir || (tinyasr ? TINYASR_CACHE_DIR : WHISPER_CACHE_DIR),
+      device: options.device || (tinyasr ? "cpu" : "auto"),
+      computeType: options.computeType || (tinyasr ? "int4" : "auto"),
       pythonBin: options.pythonBin || null,
       timeoutMs: options.timeoutMs || 120000, // 2 minutes max per audio file
       useWorker: options.useWorker !== false,
@@ -62,7 +69,7 @@ class TranscriptionRunner {
   async checkModelStatus() {
     return new Promise((resolve) => {
       const args = [
-        ENGINE_SCRIPT,
+        this.engineScript,
         "--check-model",
         "--model-dir",
         this.options.modelDir,
@@ -123,7 +130,7 @@ class TranscriptionRunner {
         this._killWorker();
 
         const args = [
-          ENGINE_SCRIPT,
+          this.engineScript,
           "--worker",
           "--model-dir",
           this.options.modelDir,
@@ -321,7 +328,7 @@ class TranscriptionRunner {
   async _transcribeSingleShot(audioPath, options = {}) {
     return new Promise((resolve, reject) => {
       const args = [
-        ENGINE_SCRIPT,
+        this.engineScript,
         audioPath,
         "--model-dir",
         this.options.modelDir,

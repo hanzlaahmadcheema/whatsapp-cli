@@ -12,6 +12,7 @@ A robust, scriptable WhatsApp automation suite for the terminal and AI agents:
 - **Model Context Protocol (MCP) Server:** Built-in stdio server exposing 47 tools for AI agents (OpenBot, Claude Code, Codex, Cursor, Copilot, Antigravity).
 - **Portable Agent Skill:** Turnkey skill package in [`skills/whatsapp/`](./skills/whatsapp/) with schemas, workflows, and parameter bounds.
 - **Bidirectional Media Support:** Send and receive photos/images (up to 16 MB) and documents/files (up to 100 MB). Inspect metadata and download attachments locally to disk.
+- **Local Speech Recognition:** [Telegram TinyASR](./docs/tinyasr.md) by default, with Whisper available as an explicit option.
 - **Linux Tray Manager & Sleep Recovery:** Native StatusNotifierItem system-tray indicator with automated laptop sleep/wake recovery.
 - **Universal Webhook Engine:** Outbound HTTP POST notifications with HMAC-SHA256 signatures, SSRF protection, exponential backoff, crash recovery, and granular privacy controls. See [Webhook Guide](./docs/webhooks.md).
 - **Cross-Platform:** Full support for Linux, macOS, and Windows 10/11.

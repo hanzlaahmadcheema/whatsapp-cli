@@ -2,6 +2,7 @@
 
 const { ensureDaemon, request } = require("./lib/transport");
 const { ROUTES } = require("../ipc/protocol");
+const { DEFAULT_MODEL_KEY, DEFAULT_MODEL_REPO } = require("../transcription/constants");
 const { pc, EMOJI, header, section, pair, table } = require("./lib/theme");
 
 async function getClient() {
@@ -52,11 +53,11 @@ async function transcribeStatus(flags) {
   }
 
   const s = res;
-  console.log(`\n${header("Whisper Speech-to-Text Status")}\n`);
+  console.log(`\n${header("Speech-to-Text Status")}\n`);
 
   console.log(pair("Service Enabled", s.enabled ? pc.green("yes") : pc.red("no")));
-  console.log(pair("Model Name", pc.bold(s.model || s.modelKey || "whisper-large-v3-turbo")));
-  console.log(pair("Model Repo", pc.cyan(s.modelRepo || "deepdml/faster-whisper-large-v3-turbo-ct2")));
+  console.log(pair("Model Name", pc.bold(s.model || s.modelKey || DEFAULT_MODEL_KEY)));
+  console.log(pair("Model Repo", pc.cyan(s.modelRepo || DEFAULT_MODEL_REPO)));
   console.log(pair("Device", pc.bold(s.device || "cpu")));
   console.log(pair("Compute Type", pc.bold(s.computeType || "int8")));
   console.log(pair("Language Mode", pc.dim(s.language || "auto-detect (Urdu/English/Spanish/German)")));
@@ -65,6 +66,9 @@ async function transcribeStatus(flags) {
     ? pc.green("cached & ready (offline)")
     : pc.red("not found locally");
   console.log(pair("Model Cache", modelStatusText));
+  if (!s.modelAvailable && s.modelError) {
+    console.log(pair("Setup Required", pc.yellow(s.modelError)));
+  }
   if (s.resolvedModelPath) {
     console.log(pair("Model Cache Path", pc.dim(s.resolvedModelPath)));
   }

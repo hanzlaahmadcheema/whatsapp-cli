@@ -6,6 +6,12 @@ const fs = require("fs");
 const {
   TRANSCRIPTION_STATUS,
   DEFAULT_TRANSCRIPTION_CONFIG,
+  TINYASR_MODEL_KEY,
+  TINYASR_MODEL_REPO,
+  TINYASR_CACHE_DIR,
+  WHISPER_MODEL_KEY,
+  WHISPER_MODEL_REPO,
+  WHISPER_CACHE_DIR,
 } = require("./constants");
 const { TranscriptionStore } = require("./store");
 const { TranscriptionRunner } = require("./runner");
@@ -30,6 +36,18 @@ class TranscriptionManager extends EventEmitter {
       ...DEFAULT_TRANSCRIPTION_CONFIG,
       ...options.config,
     };
+    this.config.model = process.env.WA_TRANSCRIPTION_MODEL || this.config.model;
+    if (this.config.model === TINYASR_MODEL_KEY) {
+      this.config.modelRepo = options.config?.modelRepo || TINYASR_MODEL_REPO;
+      this.config.modelDir = process.env.WA_TINYASR_MODEL_DIR || options.config?.modelDir || TINYASR_CACHE_DIR;
+      this.config.device = "cpu";
+      this.config.computeType = "int4";
+    } else if (this.config.model === WHISPER_MODEL_KEY) {
+      this.config.modelRepo = options.config?.modelRepo || WHISPER_MODEL_REPO;
+      this.config.modelDir = options.config?.modelDir || WHISPER_CACHE_DIR;
+      this.config.device = options.config?.device || "auto";
+      this.config.computeType = options.config?.computeType || "auto";
+    }
 
     if (process.env.WA_TRANSCRIPTION_ENABLED !== undefined) {
       this.config.enabled = process.env.WA_TRANSCRIPTION_ENABLED !== "false" && process.env.WA_TRANSCRIPTION_ENABLED !== "0";
@@ -385,7 +403,7 @@ class TranscriptionManager extends EventEmitter {
       return;
     }
 
-    // 3. Run Whisper transcription
+    // 3. Run transcription with the selected local engine
     try {
       let reqLang = record.language || this.config.language || "auto";
       if (reqLang === "hi") reqLang = "ur";
@@ -493,6 +511,7 @@ class TranscriptionManager extends EventEmitter {
       modelRepo: this.config.modelRepo,
       modelDir: this.config.modelDir,
       modelAvailable: modelStatus.available,
+      modelError: modelStatus.error || null,
       resolvedModelPath: modelStatus.resolved_path || null,
       device: this.config.device,
       computeType: this.config.computeType,
