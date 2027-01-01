@@ -134,6 +134,28 @@ node bin/wa.js download-media
 
 ---
 
+## Schedule a WhatsApp message
+
+These commands work in PowerShell, Command Prompt, and Linux terminals. Replace
+the example number and message with your own. The daemon must be running and
+linked to your account to send at the chosen time.
+
+```text
+wa schedule 15551234567 "See you tomorrow" --in 30m
+wa schedule list
+```
+
+For a specific time, use `--at "2027-02-05 18:00"` in the computer's local time
+or add an explicit offset, for example `--at "2027-02-05T18:00+05:00"`. Use
+`wa schedule show <ID>` to check one message and `wa schedule cancel <ID>`
+to cancel it before it starts sending. `wa schedule list --all` includes past
+results.
+
+Schedules are saved for the linked account and session. Overdue messages wait
+for the original account to reconnect. The existing send queue can delay
+delivery to respect its pacing rules. If the daemon stops during delivery,
+check the WhatsApp chat before scheduling the message again.
+
 ## CLI Command Reference
 
 | Command | Description |

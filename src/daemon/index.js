@@ -119,8 +119,10 @@ async function main(argv = process.argv.slice(2)) {
     cacheDir: args.sessionPaths.cacheDir,
     dataDir: args.sessionPaths.dataDir,
   });
+  const { MessageScheduler } = require("./message-scheduler");
   const server = new DaemonServer({
     service,
+    scheduler: new MessageScheduler({ service, dataDir: args.sessionPaths.dataDir }),
     host: args.host,
     port: args.port,
     sessionName: args.session,

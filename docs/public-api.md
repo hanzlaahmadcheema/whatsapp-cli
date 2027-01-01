@@ -1131,3 +1131,20 @@ state `false` (`{ok, typing: false, supported: false}`) — never a
   keep speaking plain HTTP to the loopback daemon exactly as before; they do
   not use the public mode. If you enable TLS on the daemon, use the HTTPS
   API directly (e.g. `curl`) instead of the local CLI.
+
+## Schedule a text message
+
+Scheduled messages use the same session and send permission as ordinary
+messages. All four routes require a send-capable API key.
+
+| Method and path | What it does |
+| --- | --- |
+| `POST /schedule` | Create a schedule with `to` (WhatsApp chat ID or `me`), `message`, and a future `scheduledAt` (Unix milliseconds). Returns the saved item and its ID. |
+| `GET /schedule` | List pending schedules. Add `?all=true` for past outcomes. |
+| `GET /schedule/:id` | Read one schedule and its known delivery result. |
+| `POST /schedule/:id/cancel` | Cancel an item that has not started sending. |
+
+The worker uses the same queue and pacing as regular sends when queue mode is
+enabled. Future schedules survive a daemon restart. When a restart interrupts
+delivery, the schedule is marked `uncertain` so it can't be sent twice
+automatically. Check the WhatsApp chat before creating a replacement schedule.

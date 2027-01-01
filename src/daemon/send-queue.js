@@ -166,7 +166,7 @@ class SendQueue {
   // Enqueue one send. Returns { ok: true, item } or
   // { ok: false, code: "DAILY_CAP_REACHED", message } when the daily cap
   // is already reached — nothing is queued in that case.
-  enqueue({ to, kind = "text", body = null, quotedMessageId = null, media = null, options = {} } = {}) {
+  enqueue({ to, kind = "text", body = null, quotedMessageId = null, media = null, options = {}, scheduleAccount } = {}) {
     if (!to) return { ok: false, code: "BAD_REQUEST", message: "`to` is required." };
     if (this.capReached()) {
       return {
@@ -186,6 +186,7 @@ class SendQueue {
       quotedMessageId: quotedMessageId || null,
       media,
       options,
+      ...(scheduleAccount ? { scheduleAccount } : {}),
       status: "queued",
       queuedAt: now,
       attempts: 0,
@@ -266,7 +267,7 @@ class SendQueue {
     const now = this._now();
     const retried = [];
     for (const item of this.items) {
-      if (item.status === "failed") {
+      if (item.status === "failed" && !item.scheduleAccount) {
         item.status = "queued";
         item.attempts = 0;
         item.lastError = null;
@@ -407,7 +408,8 @@ class SendQueue {
   // until maxAttempts, then failed with the reason kept on the item.
   _failAttempt(item, reason) {
     item.lastError = reason;
-    if (item.attempts >= this.config.maxAttempts) {
+    // A scheduled send may have reached WhatsApp before an error came back.
+    if (item.scheduleAccount || item.attempts >= this.config.maxAttempts) {
       item.status = "failed";
       item.nextAttemptAt = null;
       if (this.onFailed) {

@@ -5,6 +5,7 @@ const ROUTES = Object.freeze({
   STATUS: "/status",
   LOGIN: "/login",
   SEND: "/send",
+  SCHEDULE: "/schedule",
   CHATS: "/chats",
   CONTACTS: "/contacts",
   HISTORY: "/history",

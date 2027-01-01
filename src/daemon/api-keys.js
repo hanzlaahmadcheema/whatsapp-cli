@@ -237,6 +237,7 @@ function requiredScope(method, pathname) {
 
   // Webhook management — admin only, every method.
   if (parts[0] === "webhooks") return "admin";
+  if (parts[0] === "schedule") return "send";
 
   // GET /health, /status, /chats, /contacts, /history, /messages,
   // /messages/:id, /messages/:id/status, /search, /queue, /queue/:id,
