@@ -206,8 +206,25 @@ function applyMediaDownloadPatch() {
   console.log("[wwebjs-patch] media MIME forwarding verified");
 }
 
+function patchOutboundRegistration(source) {
+  if (source.includes("window.WWebJS.waCliOutboundHook = true;")) return source;
+  const send = "    window.WWebJS.sendMessage = async (chat, content, options = {}) => {";
+  const key = "        const newId = await window.require('WAWebMsgKey').newId();";
+  if (!source.includes(send) || !source.includes(key)) {
+    throw new Error("Could not install the self-chat reply guard for this WhatsApp library version.");
+  }
+  return source.replace(send, "    window.WWebJS.waCliOutboundHook = true;\n" + send)
+    .replace(key, key + `
+        if (typeof window.waCliRememberOutbound === 'function') {
+            await window.waCliRememberOutbound(newId, chat.id._serialized || chat.id.$1 || null);
+        }`);
+}
+
 if (require.main === module) {
   apply();
   applyMediaDownloadPatch();
+  const source = fs.readFileSync(FILE, "utf8");
+  const patched = patchOutboundRegistration(source);
+  if (patched !== source) fs.writeFileSync(FILE, patched, "utf8");
 }
-module.exports = { patchMediaDownloadSource };
+module.exports = { patchMediaDownloadSource, patchOutboundRegistration };

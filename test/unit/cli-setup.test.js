@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { PassThrough } = require("node:stream");
 const { stripVTControlCharacters } = require("node:util");
-const { setupLogin, setupWebhook } = require("../../src/cli/setup");
+const { cmdSetup, setupLogin, setupWebhook } = require("../../src/cli/setup");
 const { terminalPrompt } = require("../../src/cli/lib/prompt");
 const { resolveEndpoint } = require("../../src/cli/webhook");
 const { guidedSetup } = require("../../src/daemon/webhook-routes");
@@ -54,7 +54,7 @@ test("terminal prompts stay visible and submit with one Enter while secrets stay
 });
 
 test("webhook setup validates inputs and lets the user correct the profile and secret after a 401", async () => {
-  const prompt = mockPrompt(["other", "1", "example.net", "https://example.net/hook",
+  const prompt = mockPrompt(["other", "2", "example.net", "https://example.net/hook",
     "123", "+1 555 123 4567", "wrong-secret", "custom", "new-secret"]);
   const requests = [];
   const output = [];
@@ -72,6 +72,39 @@ test("webhook setup validates inputs and lets the user correct the profile and s
   assert.match(output.join("\n"), /secret or profile is wrong/);
   assert.match(output.at(-1), /✅/);
   assert.doesNotMatch(output.join("\n"), /wrong-secret|new-secret/);
+});
+
+test("interactive setup defaults to self-chat, skips the sender question and hides the secret", async () => {
+  const prompt = mockPrompt(["", "https://example.net/hook", "self-secret"]);
+  const output = [];
+  await setupWebhook({
+    prompt, write: (line) => output.push(line),
+    connect: async () => async (body) => {
+      assert.equal(body.profile, "openbot-self");
+      assert.equal(body.sender, undefined);
+      assert.equal(body.secret, "self-secret");
+      return { ok: true, delivered: true };
+    },
+  });
+  assert.equal(prompt.questions.length, 3);
+  assert.equal(prompt.questions[2].options.secret, true);
+  assert.match(output.at(-1), /Open WhatsApp, message your own number/);
+});
+
+test("unattended self-chat setup reads a secret file without opening prompts", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wa-self-secret-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "secret.txt");
+  fs.writeFileSync(file, "self-secret\n", { mode: 0o600 });
+  await cmdSetup({ positional: ["webhook"], flags: {
+    profile: "openbot-self", url: "https://example.net/hook", "secret-file": file,
+  } }, null, {
+    write: () => {},
+    connect: async () => async (body) => {
+      assert.deepEqual(body, { url: "https://example.net/hook", profile: "openbot-self", secret: "self-secret" });
+      return { ok: true, delivered: true };
+    },
+  });
 });
 
 test("login setup starts linking on Enter and cancels before linking", async () => {
