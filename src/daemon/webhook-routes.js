@@ -1,7 +1,9 @@
 "use strict";
 
 const { URL } = require("url");
+const { randomUUID } = require("crypto");
 const { ok, fail } = require("../ipc/protocol");
+const { isContactJid, isLidJid } = require("../ipc/jid");
 const {
   createEndpoint,
   setupEndpoint,
@@ -29,7 +31,68 @@ const {
   listBlockedContacts,
   setBlockBots,
   loadRoutingConfig,
+  validateWebhookUrl,
+  normalizeProfile,
+  isSenderBlocked,
 } = require("../webhook");
+
+async function guidedSetup(server, queue, body, deliver = dispatchWebhookRequest) {
+  const requested = body?.sender;
+  const secret = typeof body?.secret === "string" ? body.secret.trim() : "";
+  if (!secret || (requested !== "all" && !isContactJid(requested || ""))) {
+    return fail("BAD_SETUP_INPUT", "Enter a signing secret and a phone number with its country code, or choose everyone.");
+  }
+  let url, profile;
+  try {
+    url = validateWebhookUrl(body.url).url;
+    profile = normalizeProfile(body.profile);
+  } catch {
+    return fail("BAD_SETUP_INPUT", "Check the destination address. Paste the full HTTPS address from the receiving service.");
+  }
+  const exists = () => listEndpoints(queue.dataDir).some((ep) => ep.url.toLowerCase() === url.toLowerCase());
+  const duplicate = () => fail("WEBHOOK_EXISTS", "That address is already set up. Use wa webhook get with the address to check it, or run wa setup webhook with a different address.");
+  if (exists()) return duplicate();
+
+  const senders = requested === "all" ? [] : [requested];
+  if (senders.length) {
+    const service = server.service;
+    try {
+      const [contact] = await service.withClient("find webhook sender", () =>
+        service.client.getContactLidAndPhone([requested]), 10000);
+      if (contact?.pn === requested && isLidJid(contact.lid)) senders.push(contact.lid);
+    } catch {
+      // The phone number is still usable for messages that expose it.
+    }
+    if (senders.some((from) => isSenderBlocked({ from }, queue.dataDir))) {
+      return fail("SENDER_BLOCKED", "This sender is blocked. Run wa webhook blocked to check the block list, or choose another sender.");
+    }
+  }
+
+  // Use the same delivery engine as normal webhooks, with a synthetic event.
+  const eventId = generateEventId();
+  const attempt = await deliver({
+    url, secret, profile, eventId, deliveryId: randomUUID(),
+    payload: { id: eventId, event: "webhook.test", timestamp: Math.floor(Date.now() / 1000),
+      data: { message: "WhatsApp CLI setup test" } },
+    options: { timeoutMs: queue.timeoutMs },
+  });
+  if (!attempt.success) return ok({ delivered: false, statusCode: attempt.statusCode });
+  if (exists()) return duplicate();
+
+  const endpoint = createEndpoint({
+    url, profile, secret, events: ["*"], routing: { allowlist: senders },
+  }, queue.dataDir, { guidedScope: senders.length ? "sender" : "all" });
+  try {
+    if (senders.length) {
+      addRule({ endpointId: endpoint.id, contact: requested }, queue.dataDir,
+        { aliases: senders.slice(1) });
+    }
+  } catch (error) {
+    deleteEndpoint(endpoint.id, queue.dataDir);
+    throw error;
+  }
+  return ok({ delivered: true, phoneOnly: senders.length === 1 });
+}
 
 function parseIfMatch(req) {
   const raw = req.headers["if-match"];
@@ -49,6 +112,17 @@ async function handleWebhookRoute(server, req, res, pathname, method) {
 
   // Helper for parsing query params
   const qs = new URL(req.url, "http://x").searchParams;
+
+  if (pathname === "/webhooks/guided-setup" && method === "POST") {
+    return server.withBody(req, res, async (body) => {
+      try {
+        const result = await guidedSetup(server, queue, body);
+        return server.json(res, result.ok ? 200 : 400, result);
+      } catch {
+        return server.json(res, 500, fail("SETUP_FAILED", "Setup could not finish. Run wa webhook list to check what was saved before trying again."));
+      }
+    });
+  }
 
   // 1. GET /webhooks - List endpoints
   if (pathname === "/webhooks" && method === "GET") {
@@ -594,4 +668,5 @@ async function handleWebhookRoute(server, req, res, pathname, method) {
 
 module.exports = {
   handleWebhookRoute,
+  guidedSetup,
 };

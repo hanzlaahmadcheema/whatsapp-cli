@@ -1094,7 +1094,7 @@ class WebhookBridge {
     if (!endpoints || endpoints.length === 0) return;
 
     // Apply Universal Contact-Based Webhook Routing
-    let targetEndpoints = endpoints;
+    let targetEndpoints = endpoints.filter((endpoint) => !endpoint.guidedScope);
     if (this.router && typeof this.router.resolveDestinations === "function") {
       try {
         targetEndpoints = this.router.resolveDestinations(
@@ -1103,7 +1103,7 @@ class WebhookBridge {
           this.dataDir
         );
       } catch (_) {
-        targetEndpoints = endpoints;
+        // Guided destinations require a successful sender check.
       }
     }
 

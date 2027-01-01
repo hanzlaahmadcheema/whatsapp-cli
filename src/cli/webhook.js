@@ -1,15 +1,21 @@
 "use strict";
 
+const { explainError } = require("./lib/errors");
+
 const fs = require("fs");
 const path = require("path");
 const { ensureDaemon, request } = require("./lib/transport");
 const { ROUTES } = require("../ipc/protocol");
 const { pc, EMOJI, header, section, pair, table, delimiter } = require("./lib/theme");
-const { setEndpointSecret } = require("../webhook/store");
+const { terminalPrompt } = require("./lib/prompt");
+const { deliveryProblem } = require("./setup");
+const { normalizeContact } = require("../webhook/router");
+const { listEndpoints, setEndpointSecret } = require("../webhook/store");
+const { paths } = require("../config/paths");
 
 /**
  * Reads a secret safely from stdin, file, or environment variable.
- * Never accepts secret directly as command line argument to avoid leaking into bash history.
+ * Preserve file-or-value input for existing scripts.
  */
 function readSecretFromFlags(flags) {
   // 1. Standard Input (highest preference)
@@ -27,6 +33,9 @@ function readSecretFromFlags(flags) {
   //    where stdin EOF is awkward). Direct values can leak into shell
   //    history, so stdin/file remain the recommended routes.
   if (flags["secret-file"]) {
+    if (typeof flags["secret-file"] !== "string") {
+      throw new Error("After --secret-file, enter the file path. To paste securely instead, use --secret-stdin and press Enter after pasting.");
+    }
     const filePath = path.resolve(flags["secret-file"]);
     if (!fs.existsSync(filePath)) {
       return String(flags["secret-file"]).trim();
@@ -51,11 +60,71 @@ function readSecretFromFlags(flags) {
   return null;
 }
 
+async function readSecret(flags, promptWhenMissing = false) {
+  const explicit = flags["secret-file"] || flags["secret-env"];
+  if (process.stdin.isTTY && (flags["secret-stdin"] || flags.stdin || (promptWhenMissing && !explicit))) {
+    const prompt = terminalPrompt();
+    try {
+      return await prompt.ask("Paste the signing secret and press Enter (hidden): ", { secret: true });
+    } finally {
+      prompt.close();
+    }
+  }
+  return readSecretFromFlags(flags);
+}
+
+function address(value) {
+  try {
+    const parsed = new URL(value);
+    if (["https:", "http:"].includes(parsed.protocol)) return parsed.href;
+  } catch {}
+  return null;
+}
+
+async function resolveEndpoint(reference, list) {
+  const url = address(reference);
+  if (!url) {
+    if (/^[a-z][\w+.-]*:\/\//i.test(reference)) {
+      throw new Error("Use a webhook address starting with https:// or an existing webhook ID. Run wa webhook list to see your destinations.");
+    }
+    return reference;
+  }
+  const endpoints = await list();
+  const match = endpoints.find((endpoint) => address(endpoint.url) === url);
+  if (!match) throw new Error("No webhook has that address. Run wa webhook list to check the saved addresses, or wa setup webhook to add one.");
+  return match.id;
+}
+
+function endpointId(base, token, reference) {
+  return resolveEndpoint(reference, async () => {
+    const result = await request(base, token, "GET", ROUTES.WEBHOOKS);
+    if (!result.ok) throw new Error("Could not read the webhook list. Run wa status, then try again.");
+    return result.endpoints || [];
+  });
+}
+
+async function ruleId(base, token, reference) {
+  const url = address(reference);
+  const contact = normalizeContact(reference);
+  // Known route IDs still go directly to the API.
+  if (!url && !["phone", "jid", "lid", "group"].includes(contact?.type)) return reference;
+  const result = await request(base, token, "GET", `${ROUTES.WEBHOOKS}/routes`);
+  if (!result.ok) throw new Error("Could not read sender rules. Try wa webhook route list.");
+  const target = url ? await endpointId(base, token, reference) : null;
+  const rules = (result.rules || []).filter((rule) => target
+    ? rule.endpointId === target
+    : normalizeContact(rule.contact)?.canonicalJid === contact.canonicalJid);
+  if (rules.length === 1) return rules[0].id;
+  throw new Error(rules.length > 1
+    ? "More than one rule matches. Run wa webhook route list and use the ID of the rule you want."
+    : "No sender rule matches. Run wa webhook route list to check the saved rules.");
+}
+
 /**
  * Main entry point for `wa webhook <subcommand>`
  */
 async function cmdWebhook(argv) {
-  const sub = argv.positional[0] || "help";
+  const sub = argv.flags?.help || argv.flags?.h ? "help" : argv.positional[0] || "help";
   const restPositional = argv.positional.slice(1);
   const flags = argv.flags || {};
 
@@ -105,7 +174,10 @@ async function cmdWebhook(argv) {
     case "routes":
       return webhookRoute(restPositional, flags);
     case "help":
+      return webhookHelp();
     default:
+      console.error("Unknown webhook action. Run wa webhook --help to see the choices.");
+      process.exitCode = 2;
       return webhookHelp();
   }
 }
@@ -120,13 +192,13 @@ async function webhookList(flags) {
   const res = await request(base, token, "GET", ROUTES.WEBHOOKS);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to list webhooks")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to list webhooks", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
   const endpoints = res.endpoints || [];
   if (endpoints.length === 0) {
-    console.log(`${pc.dim("No webhook endpoints registered.")} Use ${pc.cyan("wa webhook add <url>")} to add one.`);
+    console.log(`${pc.dim("No webhooks set up.")} Run ${pc.cyan("wa setup webhook")} to connect one.`);
     return;
   }
 
@@ -161,18 +233,19 @@ async function webhookAdd(positional, flags) {
 
   let secret;
   try {
-    secret = readSecretFromFlags(flags);
+    secret = await readSecret(flags);
   } catch (err) {
     console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
     process.exit(1);
   }
 
+  if (!address(url)) throw new Error("Paste the full webhook address starting with https://. For an existing webhook, use wa webhook update.");
   const { base, token } = await getClient();
 
   const events = flags.events ? flags.events.split(",").map((s) => s.trim()) : ["*"];
   const name = flags.name || flags.n || null;
   const enabled = flags.disabled ? false : true;
-  const profile = flags.profile || "generic";
+  const profile = flags.profile === "custom" ? "generic" : flags.profile || "generic";
 
   const security = {};
   if (flags["allow-localhost"] || flags.localhost) security.allowLocalhost = true;
@@ -192,7 +265,7 @@ async function webhookAdd(positional, flags) {
   const res = await request(base, token, "POST", ROUTES.WEBHOOKS, payload);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to create webhook")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to create webhook", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -217,16 +290,17 @@ async function webhookAdd(positional, flags) {
 
 async function webhookGet(id, flags) {
   if (!id) {
-    console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required.")}`);
+    console.error(`${EMOJI.fail} ${pc.red("Paste the webhook address or ID. Run wa webhook list to find it.")}`);
     console.error(`Usage: ${pc.cyan("wa webhook get <id>")}`);
     process.exit(1);
   }
 
   const { base, token } = await getClient();
+  id = encodeURIComponent(await endpointId(base, token, id));
   const res = await request(base, token, "GET", `${ROUTES.WEBHOOKS}/${id}`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || `Endpoint "${id}" not found`)}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, `Endpoint "${id}" not found`, "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -246,7 +320,7 @@ async function webhookGet(id, flags) {
 
 async function webhookUpdate(id, flags) {
   if (!id) {
-    console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required.")}`);
+    console.error(`${EMOJI.fail} ${pc.red("Paste the webhook address or ID. Run wa webhook list to find it.")}`);
     console.error(`Usage: ${pc.cyan("wa webhook update <id> [--url <url>] [--profile <generic|openbot>] [--enable|--disable]")}`);
     process.exit(1);
   }
@@ -254,20 +328,16 @@ async function webhookUpdate(id, flags) {
   const updates = {};
   if (flags.url) updates.url = flags.url;
   if (flags.name !== undefined) updates.name = flags.name;
-  if (flags.profile) updates.profile = flags.profile;
+  if (flags.profile) updates.profile = flags.profile === "custom" ? "generic" : flags.profile;
   if (flags.events) updates.events = flags.events.split(",").map((s) => s.trim());
   if (flags.enable) updates.enabled = true;
   if (flags.disable) updates.enabled = false;
-  if (flags.name !== undefined) updates.name = flags.name;
-  if (flags.events) updates.events = flags.events.split(",").map((s) => s.trim());
-  if (flags.enable) updates.enabled = true;
-  if (flags.disable) updates.enabled = false;
-
   const { base, token } = await getClient();
+  id = encodeURIComponent(await endpointId(base, token, id));
   const res = await request(base, token, "PATCH", `${ROUTES.WEBHOOKS}/${id}`, updates);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || `Failed to update endpoint "${id}"`)}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, `Failed to update endpoint "${id}"`, "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -276,16 +346,17 @@ async function webhookUpdate(id, flags) {
 
 async function webhookDelete(id, flags) {
   if (!id) {
-    console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required.")}`);
+    console.error(`${EMOJI.fail} ${pc.red("Paste the webhook address or ID. Run wa webhook list to find it.")}`);
     console.error(`Usage: ${pc.cyan("wa webhook delete <id>")}`);
     process.exit(1);
   }
 
   const { base, token } = await getClient();
+  id = encodeURIComponent(await endpointId(base, token, id));
   const res = await request(base, token, "DELETE", `${ROUTES.WEBHOOKS}/${id}`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || `Failed to delete endpoint "${id}"`)}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, `Failed to delete endpoint "${id}"`, "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -294,16 +365,17 @@ async function webhookDelete(id, flags) {
 
 async function webhookRotateSecret(id, flags) {
   if (!id) {
-    console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required.")}`);
+    console.error(`${EMOJI.fail} ${pc.red("Paste the webhook address or ID. Run wa webhook list to find it.")}`);
     console.error(`Usage: ${pc.cyan("wa webhook rotate <id>")}`);
     process.exit(1);
   }
 
   const { base, token } = await getClient();
+  id = encodeURIComponent(await endpointId(base, token, id));
   const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/${id}/rotate-secret`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || `Failed to rotate secret for "${id}"`)}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, `Failed to rotate secret for "${id}"`, "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -316,18 +388,19 @@ async function webhookRotateSecret(id, flags) {
 
 async function webhookTest(id, flags) {
   if (!id) {
-    console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required.")}`);
+    console.error(`${EMOJI.fail} ${pc.red("Paste the webhook address or ID. Run wa webhook list to find it.")}`);
     console.error(`Usage: ${pc.cyan("wa webhook test <id>")}`);
     process.exit(1);
   }
 
   const { base, token } = await getClient();
-  process.stdout.write(pc.dim(`Sending test event to webhook "${id}"...\n`));
+  id = encodeURIComponent(await endpointId(base, token, id));
+  process.stdout.write(pc.dim("Sending a test to the webhook…\n"));
 
   const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/${id}/test`);
 
   if (!res.ok) {
-    console.error(`\n${EMOJI.fail} ${pc.red(res.error?.message || "Test dispatch failed")}`);
+    console.error(`\n${EMOJI.fail} ${pc.red(explainError(res.error, "Test dispatch failed", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -338,7 +411,7 @@ async function webhookTest(id, flags) {
     );
   } else {
     console.log(
-      `\n${EMOJI.fail} ${pc.red(`Test delivery failed:`)} ${attempt.error || `HTTP ${attempt.statusCode}`} ${pc.dim(`(${attempt.durationMs}ms)`)}\n`
+      `\n${EMOJI.fail} ${pc.red(deliveryProblem(attempt.statusCode))} Run wa webhook test again after correcting it.\n`
     );
   }
 }
@@ -346,7 +419,7 @@ async function webhookTest(id, flags) {
 async function webhookDeliveries(flags) {
   const { base, token } = await getClient();
   const query = {};
-  if (flags.endpoint || flags.endpointId) query.endpointId = flags.endpoint || flags.endpointId;
+  if (flags.endpoint || flags.endpointId) query.endpointId = await endpointId(base, token, flags.endpoint || flags.endpointId);
   if (flags.status) query.status = flags.status;
   if (flags.event || flags.eventType) query.eventType = flags.event || flags.eventType;
   if (flags.limit) query.limit = flags.limit;
@@ -355,7 +428,7 @@ async function webhookDeliveries(flags) {
   const res = await request(base, token, "GET", `${ROUTES.WEBHOOKS}/deliveries`, null, { query });
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to query deliveries")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to query deliveries", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -404,7 +477,7 @@ async function webhookRetry(deliveryId, flags) {
   const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/deliveries/${deliveryId}/retry`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || `Failed to retry delivery "${deliveryId}"`)}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, `Failed to retry delivery "${deliveryId}"`, "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -416,7 +489,7 @@ async function webhookStats(flags) {
   const res = await request(base, token, "GET", `${ROUTES.WEBHOOKS}/stats`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to fetch stats")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to fetch stats", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -440,7 +513,7 @@ async function webhookClean(flags) {
   const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/clean`, body);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Cleanup failed")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Cleanup failed", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -460,7 +533,7 @@ async function webhookSetSecret(id, flags) {
 
   let secret;
   try {
-    secret = readSecretFromFlags(flags);
+    secret = await readSecret(flags, true);
   } catch (err) {
     console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
     process.exit(1);
@@ -475,7 +548,9 @@ async function webhookSetSecret(id, flags) {
   }
 
   try {
-    const updated = setEndpointSecret(id, secret);
+    const dir = path.join(paths.dataDir, "webhooks");
+    const resolved = await resolveEndpoint(id, () => listEndpoints(dir));
+    const updated = setEndpointSecret(resolved, secret, dir);
     console.log(`\n${EMOJI.ok} ${pc.green(`Signing secret successfully updated for endpoint "${id}".`)}\n`);
     console.log(pair("ID", pc.cyan(updated.id)));
     console.log(pair("Profile", updated.profile || "generic"));
@@ -496,7 +571,7 @@ async function webhookRoute(positional, flags) {
   if (action === "list" || action === "ls") {
     const res = await request(base, token, "GET", routesUrl);
     if (!res.ok) {
-      console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to list routing rules")}`);
+      console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to list routing rules", "Run wa webhook --help for the command format."))}`);
       process.exit(1);
     }
 
@@ -574,9 +649,9 @@ async function webhookRoute(positional, flags) {
 
   if (action === "add" || action === "create") {
     const contact = rest[0] || flags.contact;
-    const endpointId = rest[1] || flags.endpoint || flags.endpointId;
+    const destination = rest[1] || flags.endpoint || flags.endpointId;
 
-    if (!contact || !endpointId) {
+    if (!contact || !destination) {
       console.error(`${EMOJI.fail} ${pc.red("Contact and endpointId are required.")}`);
       console.error(`Usage: ${pc.cyan("wa webhook route add <contact> <endpointId> [--events <event,event>] [--priority <n>] [--name <str>]")}`);
       process.exit(1);
@@ -584,7 +659,7 @@ async function webhookRoute(positional, flags) {
 
     const payload = {
       contact,
-      endpointId,
+      endpointId: await endpointId(base, token, destination),
       priority: flags.priority ? parseInt(flags.priority, 10) : 0,
       name: flags.name || null,
       enabled: flags.disabled ? false : true,
@@ -593,7 +668,7 @@ async function webhookRoute(positional, flags) {
 
     const res = await request(base, token, "POST", routesUrl, payload);
     if (!res.ok) {
-      console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to add routing rule")}`);
+      console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to add routing rule", "Run wa webhook --help for the command format."))}`);
       process.exit(1);
     }
 
@@ -619,16 +694,16 @@ async function webhookRoute(positional, flags) {
 
     const payload = {};
     if (flags.contact) payload.contact = flags.contact;
-    if (flags.endpoint || flags.endpointId) payload.endpointId = flags.endpoint || flags.endpointId;
+    if (flags.endpoint || flags.endpointId) payload.endpointId = await endpointId(base, token, flags.endpoint || flags.endpointId);
     if (flags.priority !== undefined) payload.priority = parseInt(flags.priority, 10);
     if (flags.name !== undefined) payload.name = flags.name;
     if (flags.events !== undefined) payload.events = flags.events.toLowerCase() === "all" ? null : flags.events.split(",").map((event) => event.trim()).filter(Boolean);
     if (flags.enable) payload.enabled = true;
     if (flags.disable || flags.disabled) payload.enabled = false;
 
-    const res = await request(base, token, "PATCH", `${routesUrl}/${id}`, payload);
+    const res = await request(base, token, "PATCH", `${routesUrl}/${encodeURIComponent(await ruleId(base, token, id))}`, payload);
     if (!res.ok) {
-      console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to update routing rule")}`);
+      console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to update routing rule", "Run wa webhook --help for the command format."))}`);
       process.exit(1);
     }
 
@@ -644,9 +719,9 @@ async function webhookRoute(positional, flags) {
       process.exit(1);
     }
 
-    const res = await request(base, token, "DELETE", `${routesUrl}/${id}`);
+    const res = await request(base, token, "DELETE", `${routesUrl}/${encodeURIComponent(await ruleId(base, token, id))}`);
     if (!res.ok) {
-      console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to delete routing rule")}`);
+      console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to delete routing rule", "Run wa webhook --help for the command format."))}`);
       process.exit(1);
     }
 
@@ -655,23 +730,23 @@ async function webhookRoute(positional, flags) {
   }
 
   if (action === "fallback") {
-    const endpointId = rest[0];
+    const destination = rest[0];
     const enabled = flags.disable ? false : true;
 
-    if (!endpointId && !flags.disable) {
+    if (!destination && !flags.disable) {
       console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required for fallback.")}`);
       console.error(`Usage: ${pc.cyan("wa webhook route fallback <endpointId> [--disable]")}`);
       process.exit(1);
     }
 
     const payload = {
-      endpointId: endpointId || null,
-      enabled: endpointId ? enabled : false,
+      endpointId: destination ? await endpointId(base, token, destination) : null,
+      enabled: destination ? enabled : false,
     };
 
     const res = await request(base, token, "POST", `${routesUrl}/fallback`, payload);
     if (!res.ok) {
-      console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to configure fallback endpoint")}`);
+      console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to configure fallback endpoint", "Run wa webhook --help for the command format."))}`);
       process.exit(1);
     }
 
@@ -683,8 +758,8 @@ async function webhookRoute(positional, flags) {
   }
 
   if (action === "endpoint") {
-    const endpointId = rest[0];
-    if (!endpointId) {
+    const destination = rest[0];
+    if (!destination) {
       console.error(`${EMOJI.fail} ${pc.red("Endpoint ID is required.")}`);
       console.error(`Usage: ${pc.cyan("wa webhook route endpoint <endpointId> [--allow <contacts>] [--exclude <contacts>]")}`);
       process.exit(1);
@@ -698,13 +773,14 @@ async function webhookRoute(positional, flags) {
       payload.exclusion = flags.exclude.split(",").map((s) => s.trim()).filter(Boolean);
     }
 
-    const res = await request(base, token, "POST", `${routesUrl}/endpoints/${endpointId}`, payload);
+    const resolved = await endpointId(base, token, destination);
+    const res = await request(base, token, "POST", `${routesUrl}/endpoints/${encodeURIComponent(resolved)}`, payload);
     if (!res.ok) {
-      console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to configure endpoint rules")}`);
+      console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to configure endpoint rules", "Run wa webhook --help for the command format."))}`);
       process.exit(1);
     }
 
-    console.log(`\n${EMOJI.ok} ${pc.green(`Rules updated for endpoint "${endpointId}".`)}\n`);
+    console.log(`\n${EMOJI.ok} ${pc.green(`Rules updated for webhook "${resolved}".`)}\n`);
     if (res.allowlist) console.log(pair("Allowlist", res.allowlist.join(", ") || pc.dim("Empty")));
     if (res.exclusion) console.log(pair("Exclusion", pc.red(res.exclusion.join(", ")) || pc.dim("Empty")));
     console.log("");
@@ -744,7 +820,7 @@ async function webhookBlock(positional, flags) {
   const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/routes/blocked`, { contact });
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to block contact")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to block contact", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -773,7 +849,7 @@ async function webhookUnblock(contactArg, flags) {
   );
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to unblock contact")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to unblock contact", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -791,7 +867,7 @@ async function webhookBlocked(flags) {
   const res = await request(base, token, "GET", `${ROUTES.WEBHOOKS}/routes/blocked`);
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to retrieve blocked contacts")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to retrieve blocked contacts", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -821,7 +897,7 @@ async function webhookBlockBots(arg, flags) {
   const res = await request(base, token, "POST", `${ROUTES.WEBHOOKS}/routes/block-bots`, { enabled });
 
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red(res.error?.message || "Failed to update bot auto-blocking")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Failed to update bot auto-blocking", "Run wa webhook --help for the command format."))}`);
     process.exit(1);
   }
 
@@ -857,6 +933,8 @@ ${pc.bold("Commands:")}
   ${pc.cyan("block-bots")} [options]  Toggle automatic bot blocking (@bot, Meta AI, Muse)
   ${pc.cyan("route")} <action>        Manage contact-based webhook routing rules
 
+Use wa setup webhook for guided setup. Wherever an endpoint ID is requested, you can paste its address instead.
+
 ${pc.bold("Route Actions:")}
   wa webhook route list                      List all contact rules, endpoint filters, and fallback
   wa webhook route add <contact> <epId> [--events <list>] Add contact route (optional event filter)
@@ -875,7 +953,7 @@ ${pc.bold("Options:")}
   --events <list>     Comma-separated event names (default: "*")
   --allow-localhost   Permit loopback / localhost destinations
   --allow-lan         Permit private RFC1918 LAN destinations
-  --secret-stdin      Read signing secret from stdin (recommended; no shell history leak)
+  --secret-stdin      Paste a hidden secret and press Enter, or pipe a secret from a file
   --secret-file <path|secret> Read signing secret from file, or accept the secret value directly
   --secret-env <var>  Read signing secret from environment variable (inspectable via /proc)
   --status <status>   Filter deliveries by status (pending, failed, succeeded, dead_letter)
@@ -887,4 +965,5 @@ ${pc.bold("Options:")}
 module.exports = {
   cmdWebhook,
   readSecretFromFlags,
+  resolveEndpoint,
 };

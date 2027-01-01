@@ -231,6 +231,7 @@ function createEndpoint(data = {}, customDir, options = {}) {
   if (options.setupTransaction) {
     endpoint._setupTransaction = { ...options.setupTransaction, latestUpdatedAt: endpoint.updatedAt };
   }
+  if (options.guidedScope) endpoint.guidedScope = options.guidedScope;
 
   endpoints[id] = endpoint;
   saveEndpoints(endpoints, customDir);

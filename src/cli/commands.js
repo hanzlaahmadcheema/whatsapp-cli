@@ -1,5 +1,7 @@
 "use strict";
 
+const { explainError } = require("./lib/errors");
+const { resolveChat, pickItem } = require("./lib/lookup");
 const { streamLogin } = require("./lib/login");
 const { ensureDaemon, request, daemonUrl } = require("./lib/transport");
 const { toJid, isGroupJid, shortJid } = require("../ipc/jid");
@@ -7,13 +9,14 @@ const { ROUTES } = require("../ipc/protocol");
 const { pc, EMOJI, header, section, pair, table, delimiter } = require("./lib/theme");
 const { cmdWebhook } = require("./webhook");
 const { cmdTranscribe } = require("./transcribe");
+const { cmdSetup } = require("./setup");
 
 async function getDaemon() {
   return ensureDaemon();
 }
 
-async function cmdLogin() {
-  const { base, token } = await getDaemon();
+async function cmdLogin(leaveRunning = false) {
+  const { base, token } = await ensureDaemon({ leaveRunning: leaveRunning === true });
 
   const res = await request(base, token, "GET", ROUTES.STATUS);
   if (res.ok && res.state === "ready") {
@@ -29,7 +32,7 @@ async function cmdStatus() {
   const { base, token } = await getDaemon();
   const res = await request(base, token, "GET", ROUTES.STATUS);
   if (!res.ok) {
-    console.log(`${EMOJI.fail} ${pc.red("status: error")}`);
+    console.error("Could not check your WhatsApp connection. Try wa status again in a minute, or run wa setup login if the number is unlinked.");
     return;
   }
   const { state, account, lastError } = res;
@@ -44,6 +47,11 @@ async function cmdStatus() {
 
   console.log(header("wa status"));
   console.log(pair("State", stateColor(state)));
+  if (["linking", "logged_out", "auth_failure"].includes(state)) {
+    console.log("Run wa setup login and scan the square in WhatsApp → Linked devices.");
+  } else if (state !== "ready") {
+    console.log("WhatsApp is still connecting. Wait a moment, then run wa status again.");
+  }
   if (account) {
     console.log("");
     console.log(section("Account"));
@@ -68,12 +76,12 @@ async function cmdSend(argv) {
     if (target === "me" || target === "self") {
       const status = await request(base, token, "GET", ROUTES.STATUS);
       if (!status.ok || status.state !== "ready" || !status.account || !status.account.number) {
-        console.error(`${EMOJI.fail} ${pc.red("Cannot resolve self: daemon not ready or no account number.")}`);
+        console.error(`${EMOJI.fail} ${pc.red("Could not find your own number. Run wa status or enter the destination number directly.")}`);
         process.exit(1);
       }
       target = status.account.number;
     }
-    jid = toJid(target);
+    jid = await resolveChat(base, token, target);
   } catch (err) {
     console.error(err.message);
     process.exit(2);
@@ -91,11 +99,7 @@ async function cmdSend(argv) {
   if (res.ok) {
     console.log(`${EMOJI.ok} ${pc.green("Sent.")} ${pc.dim("messageId:")} ${pc.cyan(res.messageId || "(unknown)")}`);
   } else {
-    console.error(`${EMOJI.fail} ${pc.red("Failed:")} ${res.error && res.error.message}`);
-    if (res.error && res.error.code === "NOT_READY") {
-      console.error(`  ${pc.dim("Try:")} wa status`);
-      console.error(`  ${pc.dim("The daemon may still be syncing, or the login session expired.")}`);
-    }
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Could not send the message", "Check the destination number and run wa status."))}`);
     process.exit(1);
   }
 }
@@ -125,12 +129,12 @@ async function cmdSendImage(argv) {
     if (target === "me" || target === "self") {
       const status = await request(base, token, "GET", ROUTES.STATUS);
       if (!status.ok || status.state !== "ready" || !status.account || !status.account.number) {
-        console.error(`${EMOJI.fail} ${pc.red("Cannot resolve self: daemon not ready or no account number.")}`);
+        console.error(`${EMOJI.fail} ${pc.red("Could not find your own number. Run wa status or enter the destination number directly.")}`);
         process.exit(1);
       }
       target = status.account.number;
     }
-    jid = toJid(target);
+    jid = await resolveChat(base, token, target);
   } catch (err) {
     console.error(err.message);
     process.exit(2);
@@ -155,7 +159,7 @@ async function cmdSendImage(argv) {
   if (res.ok) {
     console.log(`${EMOJI.ok} ${pc.green("Sent.")} ${pc.dim("messageId:")} ${pc.cyan(res.messageId || "(unknown)")}`);
   } else {
-    console.error(`${EMOJI.fail} ${pc.red("Failed:")} ${res.error && res.error.message}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Could not send the message", "Check the destination number and run wa status."))}`);
     process.exit(1);
   }
 }
@@ -186,12 +190,12 @@ async function cmdSendFile(argv) {
     if (target === "me" || target === "self") {
       const status = await request(base, token, "GET", ROUTES.STATUS);
       if (!status.ok || status.state !== "ready" || !status.account || !status.account.number) {
-        console.error(`${EMOJI.fail} ${pc.red("Cannot resolve self: daemon not ready or no account number.")}`);
+        console.error(`${EMOJI.fail} ${pc.red("Could not find your own number. Run wa status or enter the destination number directly.")}`);
         process.exit(1);
       }
       target = status.account.number;
     }
-    jid = toJid(target);
+    jid = await resolveChat(base, token, target);
   } catch (err) {
     console.error(err.message);
     process.exit(2);
@@ -217,7 +221,7 @@ async function cmdSendFile(argv) {
   if (res.ok) {
     console.log(`${EMOJI.ok} ${pc.green("Sent.")} ${pc.dim("messageId:")} ${pc.cyan(res.messageId || "(unknown)")}`);
   } else {
-    console.error(`${EMOJI.fail} ${pc.red("Failed:")} ${res.error && res.error.message}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Could not send the message", "Check the destination number and run wa status."))}`);
     process.exit(1);
   }
 }
@@ -228,6 +232,7 @@ async function cmdChats(argv) {
   const res = await request(base, token, "GET", ROUTES.CHATS, null, {
     query: { limit },
   });
+  if (!res.ok) throw new Error(explainError(res.error, "Could not list chats", "Run wa status to check the connection."));
   const chats = (res.ok && res.chats) || [];
   if (chats.length === 0) {
     console.log(`${pc.dim("No chats.")}`);
@@ -235,7 +240,7 @@ async function cmdChats(argv) {
   }
   console.log(header(`chats (${chats.length})`));
   const rows = chats.map((c) => [
-    pc.cyan(c.id ? shortJid(c.id) : "?"),
+    pc.cyan(c.id ? (c.isGroup ? c.id : shortJid(c.id)) : "?"),
     c.name || c.id || "",
     c.isGroup ? pc.yellow("group") : pc.dim("dm"),
   ]);
@@ -248,6 +253,7 @@ async function cmdContacts(argv) {
   const res = await request(base, token, "GET", ROUTES.CONTACTS, null, {
     query: name ? { name } : {},
   });
+  if (!res.ok) throw new Error(explainError(res.error, "Could not list contacts", "Run wa status to check the connection."));
   const contacts = (res.ok && res.contacts) || [];
   if (contacts.length === 0) {
     console.log(`${pc.dim("No contacts.")}`);
@@ -270,7 +276,7 @@ async function cmdHistory(argv) {
   }
   let jid;
   try {
-    jid = toJid(target);
+    jid = await resolveChat(base, token, target);
   } catch (err) {
     console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
     process.exit(2);
@@ -332,7 +338,8 @@ async function cmdReceive(argv) {
 
 async function cmdLogout() {
   const { base, token } = await getDaemon();
-  await request(base, token, "POST", ROUTES.LOGOUT);
+  const result = await request(base, token, "POST", ROUTES.LOGOUT);
+  if (!result.ok) throw new Error("Could not unlink this computer. Run wa status and try wa logout again when connected.");
   console.log(`${EMOJI.y} ${pc.green("Logged out.")}`);
 }
 
@@ -405,7 +412,7 @@ async function cmdToken(parsed) {
   if (sub === "rotate") {
     const token = rotateStoredToken();
     console.log(pair("New API key", token));
-    console.log("Restart the daemon for the new key to take effect: wa stop && wa daemon start");
+    console.log("Run wa restart to apply your new key.");
     if (process.env.WA_API_KEY) {
       console.log(
         pc.yellow(
@@ -653,7 +660,7 @@ async function cmdChat(argv) {
   }
   let jid;
   try {
-    jid = toJid(target);
+    jid = await resolveChat(base, token, target);
   } catch (err) {
     console.error(`${EMOJI.fail} ${pc.red(err.message)}`);
     process.exit(2);
@@ -805,6 +812,7 @@ async function cmdRestart() {
 }
 
 async function cmdTray(argv) {
+  if (process.platform !== "linux") throw new Error("The tray command is Linux only. Run wa status to check the connection in your terminal.");
   const { startTrayManager, stopTrayManager, getTrayStatus } = require("../tray");
   if (argv && argv.flags && argv.flags.stop) {
     const res = stopTrayManager();
@@ -836,6 +844,9 @@ async function cmdTray(argv) {
 }
 
 async function cmdAutostart(argv) {
+  if (process.platform !== "linux") {
+    throw new Error("This command uses Linux systemd. Run wa setup login to start WhatsApp on this computer.");
+  }
   const fs = require("fs");
   const path = require("path");
   const os = require("os");
@@ -916,11 +927,11 @@ WantedBy=graphical-session.target
     let trayEnabled = false;
     let daemonEnabled = false;
     try {
-      const out = execSync("systemctl --user is-enabled whatsapp-tray.service 2>/dev/null", { encoding: "utf8" }).trim();
+      const out = execSync("systemctl --user is-enabled whatsapp-tray.service", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       trayEnabled = out === "enabled";
     } catch (_) {}
     try {
-      const out = execSync("systemctl --user is-enabled whatsapp-daemon.service 2>/dev/null", { encoding: "utf8" }).trim();
+      const out = execSync("systemctl --user is-enabled whatsapp-daemon.service", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       daemonEnabled = out === "enabled";
     } catch (_) {}
 
@@ -1160,7 +1171,7 @@ async function cmdMedia(argv) {
 
   const res = await request(base, token, "GET", ROUTES.RECENT_MEDIA, null, { query });
   if (!res.ok) {
-    console.error(`${EMOJI.fail} ${pc.red((res.error && res.error.message) || "Failed to fetch media.")}`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Could not list attachments", "Run wa status to check the connection."))}`);
     process.exit(1);
   }
 
@@ -1188,7 +1199,7 @@ async function cmdMedia(argv) {
     const statusStr = m.downloaded ? pc.green("downloaded") : pc.dim("remote");
 
     rows.push([
-      pc.dim((m.messageId || "").slice(-18)),
+      pc.dim(m.messageId || ""),
       pc.dim(d),
       fromStr,
       typeStr,
@@ -1202,13 +1213,22 @@ async function cmdMedia(argv) {
 
 async function cmdDownloadMedia(argv) {
   const { base, token } = await getDaemon();
-  const messageId = argv.positional[0];
+  let messageId = argv.positional[0];
+  if (!messageId && process.stdin.isTTY && process.stdout.isTTY) {
+    const recent = await request(base, token, "GET", ROUTES.RECENT_MEDIA, null, { query: { limit: 10 } });
+    if (!recent.ok) throw new Error("Could not find recent attachments. Run wa media to check what’s available.");
+    const item = await pickItem((recent.items || recent.media || []).filter((entry) => entry.messageId),
+      "attachments", (entry) => `${entry.filename || entry.caption || entry.type || "Attachment"} (${entry.timestamp ? new Date(entry.timestamp * 1000).toLocaleString() : "time unknown"})`);
+    if (!item) return;
+    messageId = item.messageId;
+  }
   if (!messageId) {
     console.error(`${EMOJI.fail} ${pc.red("Usage: wa download-media <messageId> [--out <dir-or-file>]")}`);
     process.exit(2);
   }
 
   const out = argv.flags.out || argv.flags.o || undefined;
+  if (out === true) throw new Error('Enter a destination after --out, for example wa download-media --out "Downloads".');
   let outputDir = undefined;
   let filename = undefined;
 
@@ -1240,13 +1260,14 @@ async function cmdDownloadMedia(argv) {
     }
     console.log("");
   } else {
-    console.error(`${EMOJI.fail} ${pc.red("Download failed:")} ${(res.error && res.error.message) || "Unknown error"}\n`);
+    console.error(`${EMOJI.fail} ${pc.red(explainError(res.error, "Could not download the attachment", "Run wa media and choose an available attachment."))}\n`);
     process.exit(1);
   }
 }
 
 const handlers = {
   login: cmdLogin,
+  setup: (argv) => cmdSetup(argv, () => cmdLogin(true)),
   status: cmdStatus,
   send: cmdSend,
   chats: cmdChats,

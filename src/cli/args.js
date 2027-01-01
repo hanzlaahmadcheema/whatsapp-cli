@@ -2,6 +2,7 @@
 
 const COMMANDS = new Set([
   "login",
+  "setup",
   "status",
   "send",
   "chats",
@@ -49,6 +50,10 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === "--") {
+      result.positional.push(...argv.slice(i + 1));
+      break;
+    }
     if (!result.command && COMMANDS.has(arg)) {
       result.command = arg;
       continue;

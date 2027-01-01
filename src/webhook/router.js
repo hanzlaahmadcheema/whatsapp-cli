@@ -476,6 +476,37 @@ function isSenderBlocked(messageOrPayload, customDir, options = {}) {
  * @returns {Array<object>} Resolved destination endpoints (single endpoint by default to prevent fan-out)
  */
 function resolveDestinations(payload, availableEndpoints, customDir, options = {}) {
+  if (!availableEndpoints?.length) return [];
+  const config = options.routingConfig || loadRoutingConfig(customDir);
+  const guided = availableEndpoints.filter((endpoint) => endpoint.guidedScope);
+  const regular = availableEndpoints.filter((endpoint) => !endpoint.guidedScope);
+  const rules = config.rules || [];
+  const destinations = resolveLegacyDestinations(payload, regular, customDir, {
+    routingConfig: { ...config, rules: rules.filter((rule) => !rule.guided) },
+  });
+  if (!guided.length || isSenderBlocked(payload, customDir, { routingConfig: config })) {
+    return destinations;
+  }
+  const sender = extractSenderIdentifiers(payload);
+  if (!sender.size) return destinations;
+  const data = payload.data || payload;
+  const directSender = !data.isGroup && !data.chatId?.endsWith?.("@g.us")
+    ? normalizeContact(data.from || data.chatId)?.canonicalJid
+    : null;
+  const isDirectSender = (value) => directSender && normalizeContact(value)?.canonicalJid === directSender;
+  for (const endpoint of guided) {
+    const excluded = getEndpointExclusions(endpoint, config).some((c) => matchesContact(c, sender));
+    if (excluded) continue;
+    const allowed = getEndpointAllowlist(endpoint, config).some(isDirectSender);
+    const routed = rules.some((rule) => rule.enabled !== false && rule.endpointId === endpoint.id
+      && (!rule.events || rule.events.includes(payload.event))
+      && (isDirectSender(rule.contact) || rule.aliases?.some(isDirectSender)));
+    if (endpoint.guidedScope === "all" || (allowed && routed)) destinations.push(endpoint);
+  }
+  return destinations;
+}
+
+function resolveLegacyDestinations(payload, availableEndpoints, customDir, options = {}) {
   if (!Array.isArray(availableEndpoints) || availableEndpoints.length === 0) {
     return [];
   }
@@ -492,6 +523,7 @@ function resolveDestinations(payload, availableEndpoints, customDir, options = {
     Array.isArray(config.rules) && config.rules.some((r) => r.enabled !== false);
   const hasEndpointRules = Object.keys(config.endpointRules || {}).some((k) => {
     const er = config.endpointRules[k];
+    if (er.guided) return false;
     return (
       (Array.isArray(er.allowlist) && er.allowlist.length > 0) ||
       (Array.isArray(er.exclusion) && er.exclusion.length > 0)
@@ -675,7 +707,7 @@ function validateEndpointReference(endpointId, customDir) {
  * @param {string} [customDir]
  * @returns {object} Created rule
  */
-function addRule(ruleData = {}, customDir) {
+function addRule(ruleData = {}, customDir, options = {}) {
   if (!ruleData.contact || typeof ruleData.contact !== "string" || !ruleData.contact.trim()) {
     throw new Error("A valid contact (phone number or JID) is required.");
   }
@@ -703,6 +735,10 @@ function addRule(ruleData = {}, customDir) {
   };
   const events = normalizeRuleEvents(ruleData.events);
   if (events) rule.events = events;
+  if (endpoint.guidedScope) {
+    rule.guided = true;
+    rule.aliases = options.aliases || [];
+  }
 
   config.rules.push(rule);
   saveRoutingConfig(config, customDir);
@@ -733,10 +769,16 @@ function updateRule(id, updates = {}, customDir) {
     const norm = normalizeContact(updates.contact);
     rule.contact = norm.canonicalJid || norm.raw;
     rule.rawContact = updates.contact.trim();
+    if (rule.aliases) rule.aliases = [];
   }
 
   if (updates.endpointId !== undefined) {
     const endpoint = validateEndpointReference(updates.endpointId, customDir);
+    if (rule.endpointId !== endpoint.id) {
+      if (endpoint.guidedScope) rule.guided = true;
+      else delete rule.guided;
+      delete rule.aliases;
+    }
     rule.endpointId = endpoint.id;
   }
 
@@ -816,6 +858,7 @@ function setFallback({ endpointId, enabled = true } = {}, customDir) {
 
   if (endpointId) {
     const endpoint = validateEndpointReference(endpointId, customDir);
+    if (endpoint.guidedScope && enabled) throw new Error("This webhook has its own sender setting. Use wa setup webhook and choose all for a new address.");
     config.fallback = {
       endpointId: endpoint.id,
       enabled: Boolean(enabled),
@@ -870,7 +913,7 @@ function setEndpointRules(endpointId, { allowlist, exclusion } = {}, customDir) 
     exclusion: exclusion !== undefined ? cleanList(exclusion) : current.exclusion || [],
   };
 
-  config.endpointRules[endpoint.id] = updated;
+  config.endpointRules[endpoint.id] = endpoint.guidedScope ? { ...updated, guided: true } : updated;
   saveRoutingConfig(config, customDir);
 
   return { endpointId: endpoint.id, ...updated };

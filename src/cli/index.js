@@ -3,10 +3,12 @@
 const pc = require("picocolors");
 const { parseArgs, COMMANDS } = require("./args");
 const handlers = require("./commands");
+const { explainError } = require("./lib/errors");
 
 const USAGE = `${pc.bold(pc.cyan("wa"))} ${pc.dim("— WhatsApp CLI")}
 
 ${pc.bold("Commands:")}
+  ${pc.cyan("setup")} <login|webhook> Follow the steps to link your number or connect a service
   ${pc.cyan("login")}                Link this device / show QR for first-time setup
   ${pc.cyan("status")}               Show current daemon and session state
   ${pc.cyan("send")} <to> <message>  Send a message to a contact or group
@@ -22,6 +24,7 @@ ${pc.bold("Commands:")}
   ${pc.cyan("chat")} <to>            Live stream a specific chat (incoming & outgoing)
   ${pc.cyan("receive")}               Stream incoming messages (Ctrl-C to stop)
   ${pc.cyan("logout")}               Force logout / unlink the device
+  ${pc.cyan("transcribe")} <action>  View and manage voice note transcripts
   ${pc.cyan("daemon")} [--session <name>] [--host <ip>] [--port <port>]  Start the daemon, or show its state
   ${pc.cyan("token")} <show|rotate>   Manage the daemon API key (x-wa-token)
   ${pc.cyan("keys")} <create|list|revoke|rotate>  Manage scoped API keys (read/send/admin)
@@ -30,6 +33,7 @@ ${pc.bold("Commands:")}
   ${pc.cyan("mcp")}                  Start MCP (Model Context Protocol) stdio server
   ${pc.cyan("tray")}                 Manage Linux system tray manager (--foreground, --stop, --status)
   ${pc.cyan("reconnect")}            Trigger controlled WhatsApp session recovery
+  ${pc.cyan("stop")} / ${pc.cyan("restart")}       Stop or restart the background service
   ${pc.cyan("autostart")} [action]   Manage systemd user service autostart (enable, disable, status)
 
 ${pc.dim("Options:")}
@@ -47,8 +51,9 @@ async function run(argv) {
   }
 
   if (!parsed.command || !COMMANDS.has(parsed.command)) {
-    process.stderr.write(USAGE);
-    process.exit(2);
+    process.stderr.write("Command not recognized. Run wa --help for the list, or wa setup login to get started.\n");
+    process.exitCode = 2;
+    return;
   }
 
   // Phase 5 — resolve the active session before any handler runs, so
@@ -62,8 +67,9 @@ async function run(argv) {
       env: process.env,
     });
   } catch (err) {
-    process.stderr.write(`${pc.red("Error:")} ${err.message}\n`);
-    process.exit(2);
+    process.stderr.write("Invalid session name. Use 1–32 lowercase letters, numbers, hyphens or underscores. Start with a letter or number. Run wa sessions list to see saved names.\n");
+    process.exitCode = 2;
+    return;
   }
 
   const handler = handlers[parsed.command];
@@ -72,7 +78,17 @@ async function run(argv) {
     process.exit(2);
   }
 
-  await handler(parsed);
+  const { showHelp } = require("./lib/help");
+  if ((parsed.flags.help || parsed.flags.h) && showHelp(parsed.command)) return;
+  try {
+    await handler(parsed);
+  } catch (error) {
+    const next = ["setup", "webhook", "webhooks"].includes(parsed.command)
+      ? "Run wa setup --help or wa webhook --help."
+      : `Run wa ${parsed.command} --help for the command format.`;
+    process.stderr.write(`❌ ${explainError(error, "The command could not finish", next)}\n`);
+    process.exitCode = error.code === "INPUT_CANCELLED" ? 130 : 1;
+  }
 }
 
 module.exports = { run, USAGE };
