@@ -34,22 +34,34 @@ test("terminal prompts stay visible and submit with one Enter while secrets stay
   const prompt = terminalPrompt(input, output);
   t.after(() => prompt.close());
 
-  for (const [label, value] of [
-    ["Receiving service: ", "1"],
-    ["Webhook address: ", "https://example.net/hook"],
-    ["Sender phone number: ", "+15551234567"],
-  ]) {
-    const answer = prompt.ask(label);
-    // readline erases the current line before drawing its prompt.
-    const visiblePrompt = stripVTControlCharacters(rendered.split("\x1b[0J").at(-1));
-    input.write(value + "\r");
-    assert.equal(await answer, value);
-    assert.equal(visiblePrompt, label);
-  }
-  const secret = prompt.ask("Signing secret: ", { secret: true });
-  input.write("mock-secret\r");
-  assert.equal(await secret, "mock-secret");
-  assert.match(rendered, /Signing secret: /);
+  // Read only this question's output. Windows can draw the next prompt
+  // without emitting readline's clear-screen escape sequence.
+  const answers = ["", "https://example.net/hook", "mock-secret"];
+  const questions = [];
+  await setupWebhook({
+    prompt: {
+      async ask(label, options) {
+        assert.ok(answers.length, "Unexpected prompt: " + label);
+        const offset = rendered.length;
+        const answer = prompt.ask(label, options);
+        const visible = stripVTControlCharacters(rendered.slice(offset));
+        questions.push(label);
+        const value = answers.shift();
+        input.write(value + "\r");
+        const submitted = await answer;
+        assert.equal(visible, label);
+        assert.equal(submitted, value);
+        return submitted;
+      },
+    },
+    write: () => {},
+    connect: async () => async () => ({ ok: true, delivered: true }),
+  });
+  assert.deepEqual(questions, [
+    "Choose a receiving service [1]: ",
+    "Paste the webhook address: ",
+    "Paste the signing secret and press Enter (hidden): ",
+  ]);
   assert.doesNotMatch(rendered, /mock-secret/);
 });
 
